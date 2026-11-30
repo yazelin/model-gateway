@@ -70,6 +70,10 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     if (!db.prepare('PRAGMA table_info(api_keys)').all().some((c) => c.name === 'key_prefix')) {
       db.exec('ALTER TABLE api_keys ADD COLUMN key_prefix TEXT');
     }
+    // 舊資料庫的 api_keys 沒有 note 欄位：補上
+    if (!db.prepare('PRAGMA table_info(api_keys)').all().some((c) => c.name === 'note')) {
+      db.exec('ALTER TABLE api_keys ADD COLUMN note TEXT');
+    }
     db.exec('PRAGMA wal_checkpoint(PASSIVE)');
   } finally {
     process.umask(oldMask);
@@ -80,10 +84,10 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
 
   const keys = {
     // 金鑰只存雜湊，明文只在建立時回傳一次。
-    create(name, cls) {
+    create(name, cls, note = null) {
       const key = 'mg_' + crypto.randomBytes(24).toString('base64url');
-      const r = db.prepare('INSERT INTO api_keys (name, class, key_hash, key_prefix, enabled, created_at) VALUES (?,?,?,?,1,?)')
-        .run(name, cls, hash(key), key.slice(0, 8), now());
+      const r = db.prepare('INSERT INTO api_keys (name, class, key_hash, key_prefix, note, enabled, created_at) VALUES (?,?,?,?,?,1,?)')
+        .run(name, cls, hash(key), key.slice(0, 8), note || null, now());
       return { id: Number(r.lastInsertRowid), key };
     },
     lookup(key) {
@@ -94,11 +98,19 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     setEnabled(id, on) {
       db.prepare('UPDATE api_keys SET enabled = ? WHERE id = ?').run(on ? 1 : 0, id);
     },
+    // 改名稱；回傳是否真的有這把金鑰
+    rename(id, name) {
+      return db.prepare('UPDATE api_keys SET name = ? WHERE id = ?').run(name, id).changes > 0;
+    },
+    // 改備註；空字串存成 NULL；回傳是否真的有這把金鑰
+    setNote(id, note) {
+      return db.prepare('UPDATE api_keys SET note = ? WHERE id = ?').run(note || null, id).changes > 0;
+    },
     delete(id) {
       db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
     },
     list() {
-      return db.prepare('SELECT id, name, class, key_prefix, enabled, created_at FROM api_keys ORDER BY id').all().map((r) => ({ ...r }));
+      return db.prepare('SELECT id, name, class, key_prefix, note, enabled, created_at FROM api_keys ORDER BY id').all().map((r) => ({ ...r }));
     },
   };
 
@@ -134,6 +146,10 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     // 某時間之後各金鑰的請求數（不含 report），只用 COUNT，不讀提示與回應
     countByKeySince(since) {
       return db.prepare("SELECT key_id, COUNT(*) AS count FROM requests WHERE at >= ? AND key_id IS NOT NULL AND kind != 'report' GROUP BY key_id ORDER BY count DESC").all(since).map((x) => ({ ...x }));
+    },
+    // 某時間之後依帳號、成敗、整點小時（at / 3600000 取整）分組的筆數，只用 COUNT，不讀提示與回應
+    summarySince(since) {
+      return db.prepare('SELECT account, ok, at / 3600000 AS h, COUNT(*) AS count FROM requests WHERE at >= ? GROUP BY account, ok, h').all(since).map((x) => ({ ...x }));
     },
     list(limit = 200) {
       this.purge();

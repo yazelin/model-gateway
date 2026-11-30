@@ -13,11 +13,12 @@ const pool = await createPool({ config, db, provider, autoSweep: false });
 const api = createApi({ config, db, pool, provider });
 
 db.requests.purge();
+db.sessions.purge();
 await new Promise((resolve, reject) => { api.server.once('error', reject); api.server.listen(config.port, process.env.GATEWAY_HOST || '127.0.0.1', resolve); });
 console.log(`[server] 監聽埠 ${api.server.address().port}`);
 
 const sweepTimer = setInterval(() => { pool.sweep().catch(() => console.error('[server] sweep 失敗')); }, 60e3);
-const purgeTimer = setInterval(() => { try { db.requests.purge(); } catch { console.error('[server] purge 失敗'); } }, 3600e3);
+const purgeTimer = setInterval(() => { try { db.requests.purge(); db.sessions.purge(); } catch { console.error('[server] purge 失敗'); } }, 3600e3);
 
 let closing = false;
 async function shutdown(sig) {

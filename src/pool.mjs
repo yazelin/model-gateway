@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pickOrder } from './picker.mjs';
+import { pickOrder, exclusions } from './picker.mjs';
 
 const USAGE_TTL_MS = 2 * 60 * 1000; // 額度快取 2 分鐘
 const USAGE_TIMEOUT_MS = 20 * 1000; // 查一次 /usage 最多 20 秒
@@ -177,7 +177,33 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     for (const n of names) { const u = db.cooldowns.get(n); if (u != null) cooldowns[n] = u; }
     const busy = new Set(names.filter(isBusy));
     const o = pickOrder({ accounts, usage: usageMap, cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz });
-    return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)) };
+    const seen = { names, usage: usageMap, cooldowns };
+    return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)), seen };
+  }
+
+  // keepOneForChat：每個啟用帳號何時能代跑文字呼叫。0＝現在就能；null＝不能且不知道何時恢復。
+  // 排除規則照 pickOrder 的（exclusions，不看保留線），再加上「借出中」；只是被短呼叫鎖住不算不能用。
+  function chatReadyAt({ names, usage: usageMap, cooldowns }) {
+    const t = now();
+    const leaseEnd = new Map();
+    for (const l of leases.values()) leaseEnd.set(l.account, Math.max(leaseEnd.get(l.account) ?? 0, l.at + (l.minutes ?? 0) * 60e3));
+    const out = new Map();
+    for (const n of names) {
+      const blocks = exclusions(n, { usage: usageMap, cooldowns, thresholds: thresholds(), priority: true, now: t });
+      if (leaseEnd.has(n)) blocks.push({ kind: 'leased', until: leaseEnd.get(n) });
+      if (!blocks.length) out.set(n, 0);
+      else out.set(n, blocks.every((b) => b.until) ? Math.max(...blocks.map((b) => b.until)) : null);
+    }
+    return out;
+  }
+  // 借出 name 之後還有沒有別的帳號能代跑
+  const spareFor = (ready, name) => [...ready].some(([m, at]) => m !== name && at === 0);
+  // 拒絕時的重試時間：別的帳號最早恢復的時間；不知道或已過去就 60 秒後
+  function keepForChat(ready) {
+    const t = now();
+    const ends = [...ready.values()].filter((x) => x);
+    const earliest = ends.length ? Math.min(...ends) : null;
+    return { ok: false, reason: 'busy', why: 'keep_for_chat', retryAt: earliest === null || earliest <= t ? t + 60e3 : earliest };
   }
 
   // 從候選帳號拿一把鎖：先照順序每個不等地試一次；都拿不到再同時等所有候選（自己借出的不等），
@@ -306,12 +332,25 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     const o = await order(keyClass);
     if (o.reason) return passReason(o);
     // 還有 MCP 狀態檔（上次關掉的 MCP 還沒開回來）的帳號不借：借用者拿到的會是少了 MCP 的帳號；等 chat 開頭還原完再借
-    const names = o.order.filter((n) => !fs.existsSync(ctxOf(byName.get(n)).mcpStateFile));
+    let names = o.order.filter((n) => !fs.existsSync(ctxOf(byName.get(n)).mcpStateFile));
+    // keepOneForChat：只借「借出後還留得下一個別的帳號能代跑」的帳號
+    if (config.keepOneForChat && names.length) {
+      // 已借出的帳號本來就借不到，不算候選（不然會等鎖等到 busy，失去 why）
+      const ready = chatReadyAt(o.seen);
+      const leased = leasedNames();
+      names = names.filter((n) => !leased.has(n) && spareFor(ready, n));
+      if (!names.length) return keepForChat(ready);
+    }
     if (!names.length) return { ok: false, reason: 'busy', retryAt: busyRetryAt() };
     const got = await acquireAny(names, waitSec, signal);
     if (!got) return { ok: false, reason: 'busy', retryAt: busyRetryAt() };
     if (got.reason) return { ok: false, reason: got.reason };
     const { name, holder } = got;
+    // 等鎖期間別人可能借走了另一個帳號：拿到鎖後再確認一次
+    if (config.keepOneForChat) {
+      const ready = chatReadyAt(o.seen);
+      if (!spareFor(ready, name)) { await holder.release(); return keepForChat(ready); }
+    }
     const a = byName.get(name);
     const at = now();
     let leaseId;

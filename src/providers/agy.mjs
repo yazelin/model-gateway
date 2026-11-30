@@ -151,6 +151,30 @@ export async function restoreMcp({ bin = 'agy', home, mcpStateFile, timeoutMs = 
 // 回傳的 detail 只會是固定代碼；privateDetail／privateText 可能含提示或回應內容，
 // 只准寫進管理頁的私人請求紀錄，不可進公開輸出或 console。
 // signal 只作用在呼叫模型那一步（MCP 的關與還原不受影響，取消後照樣還原）；取消回 reason:'aborted'。
+// 模型偶爾把好幾份 JSON 物件黏在一起回（例如先回一份不合格式的、再自己補一份）。
+// 照順序切出最外層的 {...}（字串裡的括號不算），從最後一份往前找第一個解析得了的。
+export function parseLooseJson(text) {
+  try { return { ok: true, value: JSON.parse(text) }; } catch {}
+  const parts = [];
+  let depth = 0, start = -1, inStr = false, esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === '{') { if (depth === 0) start = i; depth++; }
+    else if (c === '}' && depth > 0) { depth--; if (depth === 0) parts.push(text.slice(start, i + 1)); }
+  }
+  for (let k = parts.length - 1; k >= 0; k--) {
+    try { return { ok: true, value: JSON.parse(parts[k]) }; } catch {}
+  }
+  return { ok: false };
+}
+
 export async function chat({ bin = 'agy', home, model, prompt, schema, timeoutSec = 180, timeoutMs, mcpOff = [], mcpStateFile, graceMs, killMs, signal }) {
   const deadline = Date.now() + (timeoutMs ?? (timeoutSec + 60) * 1000);
   const left = (floor = 1000) => Math.max(floor, deadline - Date.now());
@@ -220,10 +244,8 @@ async function callModel({ bin, home, model, prompt, schema, timeoutSec, timeout
   if (j === undefined) return { ok: false, reason: 'bad_output', privateText: r.stdout };
   const text = typeof j.response === 'string' ? j.response : j.response == null ? '' : JSON.stringify(j.response);
   if (!schema) return { ok: true, text, ...(r.truncated ? { truncated: true } : {}) };
-  try {
-    const json = typeof j.response === 'string' ? JSON.parse(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '')) : j.response;
-    return { ok: true, text, json };
-  } catch {
-    return { ok: false, reason: 'bad_output', privateText: text };
-  }
+  if (typeof j.response !== 'string') return { ok: true, text, json: j.response };
+  const parsed = parseLooseJson(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
+  if (parsed.ok) return { ok: true, text, json: parsed.value };
+  return { ok: false, reason: 'bad_output', privateText: text };
 }

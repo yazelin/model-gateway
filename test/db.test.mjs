@@ -170,3 +170,73 @@ test('publicPrefix 不合法就拒絕載入', () => {
   assert.equal(load('').publicPrefix, '');
   for (const bad of ['gateway', '/a b', '//x', '/x"><script>', '/a/../b/<']) assert.throws(() => load(bad), /publicPrefix/);
 });
+
+test('keys.rename 與 keys.setNote：改名、寫備註、清空備註；不存在的編號回 false', () => {
+  const db = openDb(tmp());
+  const { id, key } = db.keys.create('舊名', 'normal', '最初的備註');
+  assert.equal(db.keys.list()[0].note, '最初的備註');
+  assert.equal(db.keys.rename(id, '新名'), true);
+  assert.equal(db.keys.setNote(id, '新的備註'), true);
+  let k = db.keys.list()[0];
+  assert.equal(k.name, '新名');
+  assert.equal(k.note, '新的備註');
+  assert.equal(db.keys.lookup(key).name, '新名');
+  db.keys.setNote(id, '');
+  assert.equal(db.keys.list()[0].note, null);
+  assert.equal(db.keys.rename(999, 'x'), false);
+  assert.equal(db.keys.setNote(999, 'x'), false);
+  k = db.keys.create('沒備註', 'normal');
+  assert.equal(db.keys.list().find((r) => r.id === k.id).note, null);
+  db.close();
+});
+
+test('舊資料庫的 api_keys 沒有 note 欄位時自動補上，既有金鑰仍可用', () => {
+  const dir = tmp();
+  const old = new DatabaseSync(path.join(dir, 'gateway.db'));
+  old.exec("CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, class TEXT NOT NULL CHECK (class IN ('priority','normal')), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)");
+  old.exec("INSERT INTO api_keys (name, class, key_hash, created_at) VALUES ('舊金鑰', 'normal', 'h', 1)");
+  old.close();
+  const db = openDb(dir);
+  const k = db.keys.list()[0];
+  assert.equal(k.name, '舊金鑰');
+  assert.equal(k.note, null);
+  assert.equal(db.keys.setNote(k.id, '補上的備註'), true);
+  assert.equal(db.keys.list()[0].note, '補上的備註');
+  db.close();
+  const again = openDb(dir); // 再開一次不會重複加欄位
+  assert.equal(again.keys.list()[0].note, '補上的備註');
+  again.close();
+});
+
+test('requests.summarySince 依帳號、成敗、整點小時分組', () => {
+  const db = openDb(tmp());
+  const h = 3600e3, t = Math.floor(Date.now() / h) * h;
+  db.requests.add({ account: 'a', ok: 1, at: t + 1 });
+  db.requests.add({ account: 'a', ok: 1, at: t + 2 });
+  db.requests.add({ account: 'a', ok: 0, at: t + 3 });
+  db.requests.add({ account: 'b', ok: 1, at: t - h + 5 });
+  db.requests.add({ account: 'b', ok: 1, at: t - 30 * h });
+  const rows = db.requests.summarySince(t - 24 * h);
+  const get = (acc, ok, hh) => rows.find((r) => r.account === acc && r.ok === ok && r.h === hh)?.count;
+  assert.equal(get('a', 1, t / h), 2);
+  assert.equal(get('a', 0, t / h), 1);
+  assert.equal(get('b', 1, t / h - 1), 1);
+  assert.equal(rows.reduce((s, r) => s + r.count, 0), 4);
+  db.close();
+});
+
+test('loadConfig：label 可省略；有填就去頭尾空白；不是字串或超過 60 字丟錯', () => {
+  const dir = tmp();
+  const p = path.join(dir, 'c.json');
+  const w = (accounts) => fs.writeFileSync(p, JSON.stringify({ accounts }));
+  w([{ name: 'a', home: '/h', lockFile: '/l', label: ' 主要 ' }, { name: 'b', home: '/h', lockFile: '/l' }]);
+  const c = loadConfig(p);
+  assert.equal(c.accounts[0].label, '主要');
+  assert.equal(c.accounts[1].label, null);
+  w([{ name: 'a', home: '/h', lockFile: '/l', label: 5 }]);
+  assert.throws(() => loadConfig(p), /label/);
+  w([{ name: 'a', home: '/h', lockFile: '/l', label: 'x'.repeat(61) }]);
+  assert.throws(() => loadConfig(p), /label/);
+  const ex = loadConfig(new URL('../config.example.json', import.meta.url).pathname);
+  assert.equal(ex.accounts[0].label, '主要帳號');
+});

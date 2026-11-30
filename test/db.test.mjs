@@ -240,3 +240,15 @@ test('loadConfig：label 可省略；有填就去頭尾空白；不是字串或�
   const ex = loadConfig(new URL('../config.example.json', import.meta.url).pathname);
   assert.equal(ex.accounts[0].label, '主要帳號');
 });
+
+test('loadConfig 讀 keepOneForChat：預設 false，設 true 才開', () => {
+  const dir = tmp();
+  const p = path.join(dir, 'c.json');
+  const acc = [{ name: 'a', home: '/h', lockFile: '/l' }];
+  fs.writeFileSync(p, JSON.stringify({ accounts: acc }));
+  assert.equal(loadConfig(p).keepOneForChat, false);
+  fs.writeFileSync(p, JSON.stringify({ accounts: acc, keepOneForChat: true }));
+  assert.equal(loadConfig(p).keepOneForChat, true);
+  fs.writeFileSync(p, JSON.stringify({ accounts: acc, keepOneForChat: 'yes' }));
+  assert.equal(loadConfig(p).keepOneForChat, false);
+});

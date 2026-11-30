@@ -29,6 +29,7 @@ ${error ? `<div class="error">${esc(error)}</div>` : ''}
 <form method="post" action="${esc(base)}/admin/login">
 <label>帳號<input name="user" autocomplete="username" required></label>
 <label>密碼<input name="password" type="password" autocomplete="current-password" required></label>
+<label class="remember-row"><input type="checkbox" name="remember"> 記住我 30 天</label>
 <button>登入</button></form></div>`;
 }
 

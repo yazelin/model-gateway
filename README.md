@@ -162,6 +162,8 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 
 回陣列，每個帳號：`name`、`enabled`、`five`、`week`（剩餘百分比或 `null`）、`fiveReset`、`weekReset`（毫秒時間戳）、`usageAgeMin`（快取多久）、`cooling`、`coolUntil`、`leased`、`leaseTask`。不含路徑與 home。
 
+查詢時，快取超過 2 分鐘、又啟用且閒著的帳號會先重查一次額度（不等鎖，每個帳號最多等 20 秒）；帳號被借出、正在跑、還原中，或鎖被別的程序拿著時，回原本的快取，`usageAgeMin` 會照實變大。管理頁總覽也一樣。
+
 ## 帳號挑選規則
 
 規則如下：
@@ -172,7 +174,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 4. 查不到用量的帳號視為可用（快取超過 30 分鐘也視為查不到），排在有資訊的後面。
 5. 全部被排除時：`priority` 照第 2 步順序照用；`normal` 只有在「每個被排除的帳號都是因為週保留線」時才回 429 `reserve`；混有其他原因（冷卻、五小時不足、用光等）就回 429 `unavailable`，並帶 `retryAt`（最早可再試的時間）。
 
-額度用 `agy -p /usage` 查，快取 2 分鐘；帳號忙（被借出或正在跑）時不查、沿用快取。
+額度用 `agy -p /usage` 查，快取 2 分鐘；挑帳號與 `GET /v1/accounts` 遇到過期快取都會重查，帳號忙（被借出或正在跑）時不查、沿用快取。
 
 ## 鎖
 

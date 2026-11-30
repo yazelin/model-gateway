@@ -16,7 +16,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const provider = { ...agy, bin: path.join(here, 'fake-agy.mjs') };
 const PASS = 'correct horse';
 
-async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usage = {} } = {}) {
+async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usage = {}, labels = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-test-'));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
@@ -25,7 +25,7 @@ async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usa
     fs.mkdirSync(home);
     if (usage[name]) fs.writeFileSync(path.join(home, 'fake-usage.txt'), usage[name]);
     fs.writeFileSync(path.join(root, name + '.lock'), '');
-    return { name, provider: 'agy', home, lockFile: path.join(root, name + '.lock'), callerHomes: {}, enabled: true, mcpOff: [] };
+    return { name, label: labels[name] ?? null, provider: 'agy', home, lockFile: path.join(root, name + '.lock'), callerHomes: {}, enabled: true, mcpOff: [] };
   });
   const config = {
     accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, publicPrefix, ...(trustedProxies ? { trustedProxies } : {}),
@@ -37,10 +37,10 @@ async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usa
   const api = createApi({ config, db, pool, provider, now: () => clock.t });
   await new Promise((r) => api.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${api.server.address().port}`;
-  const req = async (p, { method = 'GET', form, cookie, ip } = {}) => {
+  const req = async (p, { method = 'GET', form, cookie, ip, auth } = {}) => {
     const r = await fetch(base + p, {
       method, redirect: 'manual',
-      headers: { ...(cookie ? { cookie } : {}), ...(ip ? { 'x-real-ip': ip } : {}), ...(form ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
+      headers: { ...(auth ? { authorization: `Bearer ${auth}` } : {}), ...(cookie ? { cookie } : {}), ...(ip ? { 'x-real-ip': ip } : {}), ...(form ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
       body: form ? new URLSearchParams(form).toString() : undefined,
     });
     const text = await r.text();
@@ -333,5 +333,158 @@ test('錯誤訊息會跳脫', async () => {
   const csrf = s.csrfOf((await s.req('/admin/accounts', { cookie: ok.cookie })).text);
   const r = await s.req('/admin/keys', { method: 'POST', cookie: ok.cookie, form: { action: 'create', name: '', class: 'x', csrf } });
   assert.equal(r.status, 400);
+  await s.stop();
+});
+
+const PAGES = ['/admin', '/admin/keys', '/admin/accounts', '/admin/requests', '/admin/leases'];
+const future = (h) => new Date(Date.now() + h * 3600e3).toISOString();
+const usageText = (five, week) => `Gemini Models\tWeekly Limit Remaining\t${week}%\t${future(50)}\nGemini Models\tFive Hour Limit Remaining\t${five}%\t${future(2)}`;
+
+test('每一頁都帶 CSP：不放行腳本，樣式只認雜湊，且雜湊對得上頁面裡的 <style>', async () => {
+  const s = await boot();
+  const ok = await s.login();
+  const all = [await s.req('/admin/login'), ...(await Promise.all(PAGES.map((p) => s.req(p, { cookie: ok.cookie }))))];
+  for (const r of all) {
+    const csp = r.headers.get('content-security-policy');
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /form-action 'self'/);
+    assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|script-src/);
+    const style = /<style>([\s\S]*?)<\/style>/.exec(r.text)[1];
+    const hash = crypto.createHash('sha256').update(style).digest('base64');
+    assert.ok(csp.includes(`'sha256-${hash}'`));
+    assert.doesNotMatch(r.text, /<script|\sstyle=|\son[a-z]+=/i, '不能有內嵌腳本、style 屬性或事件屬性');
+  }
+  await s.stop();
+});
+
+test('每一頁都不會出現未跳脫的使用者輸入（金鑰名稱與備註、帳號 label、任務、來源、提示、回應、原因）', async () => {
+  const X = '<img src=x onerror=alert(1)>';
+  const s = await boot({ labels: { a: X } });
+  const ok = await s.login();
+  const { id } = s.db.keys.create(X, 'normal', X);
+  s.db.leases.start({ key_id: id, account: 'a', task: X, where: X, minutes: 5 });
+  s.db.requests.add({ key_id: id, account: 'a', task: X, kind: 'chat', ok: 0, reason: X, prompt: X, response: X });
+  s.db.requests.add({ key_id: id, account: X, task: 't', kind: 'chat', ok: 1 });
+  for (const p of PAGES) {
+    const r = await s.req(p, { cookie: ok.cookie });
+    assert.equal(r.status, 200, p);
+    assert.ok(!r.text.includes('<img src=x'), p);
+    assert.ok(r.text.includes('&lt;img src=x onerror=alert(1)&gt;'), `${p} 應該看得到跳脫後的文字`);
+  }
+  // 錯誤頁與登入錯誤也跳脫
+  const login = await s.req('/admin/login', { method: 'POST', form: { user: X, password: X } });
+  assert.ok(!login.text.includes('<img src=x'));
+  await s.stop();
+});
+
+test('publicPrefix：每一頁的連結與表單都帶前綴', async () => {
+  const s = await boot({ publicPrefix: '/gateway' });
+  const ok = await s.login();
+  s.db.keys.create('k', 'normal');
+  for (const p of PAGES) {
+    const r = await s.req(p, { cookie: ok.cookie });
+    const urls = [...r.text.matchAll(/(?:href|action)="([^"]*)"/g)].map((m) => m[1]).filter((u) => !u.startsWith('data:'));
+    assert.ok(urls.length >= 6, p);
+    for (const u of urls) assert.ok(u.startsWith('/gateway/admin'), `${p}：${u}`);
+    for (const nav of ['/gateway/admin"', '/gateway/admin/keys"', '/gateway/admin/accounts"', '/gateway/admin/requests"', '/gateway/admin/leases"', 'action="/gateway/admin/logout"']) assert.ok(r.text.includes(nav), `${p} 缺 ${nav}`);
+  }
+  const page = await s.req('/admin/keys', { cookie: ok.cookie });
+  const csrf = s.csrfOf(page.text);
+  const e = await s.req('/admin/keys', { method: 'POST', cookie: ok.cookie, form: { action: 'edit', id: '1', name: 'n', note: '', csrf } });
+  assert.equal(e.location, '/gateway/admin/keys');
+  await s.stop();
+});
+
+test('總覽：每個帳號有五小時與每週額度條、重置時間、借出與冷卻狀態、24 小時請求數與成功率', async () => {
+  const s = await boot({ usage: { a: usageText(72, 41), b: usageText(9, 18) }, labels: { a: '主要帳號' } });
+  await s.pool.usage('a'); await s.pool.usage('b');
+  const l = await s.pool.lease({ keyClass: 'normal', task: '長時間分析', minutes: 10, where: 'w' });
+  assert.equal(l.account, 'a');
+  s.db.cooldowns.set('b', s.clock.t + 3600e3);
+  for (let i = 0; i < 3; i++) s.db.requests.add({ account: 'a', kind: 'chat', ok: 1, at: s.clock.t - 3600e3 });
+  s.db.requests.add({ account: 'a', kind: 'chat', ok: 0, at: s.clock.t - 60e3 });
+  s.db.requests.add({ account: 'b', kind: 'chat', ok: 1, at: s.clock.t - 30 * 3600e3 }); // 超過 24 小時，不算
+  const ok = await s.login();
+  const r = await s.req('/admin', { cookie: ok.cookie });
+  assert.equal((r.text.match(/<svg class="meter"/g) || []).length, 4);
+  assert.match(r.text, /<rect class="lvl-ok" width="72"/);
+  assert.match(r.text, /<rect class="lvl-crit" width="9"/);
+  assert.match(r.text, /aria-label="五小時剩 72%"/);
+  assert.match(r.text, /aria-label="每週剩 18%"/);
+  assert.match(r.text, /後重置（\d\d\/\d\d \d\d:\d\d）/);
+  assert.match(r.text, /借出中：長時間分析/);
+  assert.match(r.text, /冷卻到 \d\d\/\d\d/);
+  assert.match(r.text, /<b>主要帳號<\/b><small>a<\/small>/);
+  assert.match(r.text, /<b>b<\/b>(?!<small>)/, '沒有 label 只顯示 name');
+  assert.match(r.text, /<strong>4<\/strong><span>近 24 小時請求<\/span>/);
+  assert.match(r.text, /<strong>75%<\/strong><span>成功率<\/span>/);
+  assert.match(r.text, /<strong>4<\/strong><span>24 小時請求<\/span><\/div><div><strong>3<\/strong><span>成功<\/span><\/div><div><strong>1<\/strong><span>失敗<\/span>/);
+  assert.equal((r.text.match(/class="hit"><title>/g) || []).length, 24, '24 小時圖表每小時一根');
+  await s.stop();
+});
+
+test('金鑰改名與備註：建立時可填備註、可改、可清空、會跳脫；名稱 1～60 字、備註最多 200 字', async () => {
+  const s = await boot();
+  const ok = await s.login();
+  const csrf = s.csrfOf((await s.req('/admin/keys', { cookie: ok.cookie })).text);
+  const post = (form) => s.req('/admin/keys', { method: 'POST', cookie: ok.cookie, form: { csrf, ...form } });
+  let r = await post({ action: 'create', name: '報表', class: 'normal', note: '給月報用' });
+  assert.equal(r.status, 200);
+  const id = s.db.keys.list()[0].id;
+  assert.equal(s.db.keys.list()[0].note, '給月報用');
+  r = await post({ action: 'edit', id, name: '  月報  ', note: '<script>alert(1)</script>' });
+  assert.equal(r.status, 302);
+  assert.equal(r.location, '/admin/keys');
+  assert.deepEqual([s.db.keys.list()[0].name, s.db.keys.list()[0].note], ['月報', '<script>alert(1)</script>']);
+  const page = await s.req('/admin/keys', { cookie: ok.cookie });
+  assert.doesNotMatch(page.text, /<script/);
+  assert.ok(page.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  r = await post({ action: 'edit', id, name: '月報', note: '' });
+  assert.equal(r.status, 302);
+  assert.equal(s.db.keys.list()[0].note, null);
+  for (const bad of [{ name: '' }, { name: '   ' }, { name: 'x'.repeat(61) }, { name: 'ok', note: 'x'.repeat(201) }]) {
+    r = await post({ action: 'edit', id, note: '', ...bad });
+    assert.equal(r.status, 400, JSON.stringify(bad).slice(0, 40));
+  }
+  r = await post({ action: 'create', name: 'n', class: 'normal', note: 'x'.repeat(201) });
+  assert.equal(r.status, 400);
+  r = await post({ action: 'edit', id: 999, name: 'x', note: '' });
+  assert.equal(r.status, 400);
+  assert.equal(s.db.keys.list()[0].name, '月報');
+  assert.equal(s.db.keys.list().length, 1);
+  // 名稱剛好 60 字、備註剛好 200 字可以
+  r = await post({ action: 'edit', id, name: 'x'.repeat(60), note: 'y'.repeat(200) });
+  assert.equal(r.status, 302);
+  // 沒帶 CSRF 不能改
+  r = await s.req('/admin/keys', { method: 'POST', cookie: ok.cookie, form: { action: 'edit', id, name: 'hack', note: '' } });
+  assert.equal(r.status, 403);
+  assert.equal(s.db.keys.list()[0].name, 'x'.repeat(60));
+  await s.stop();
+});
+
+test('帳號 label：管理頁顯示 label 為主、name 為次；/v1/accounts 仍只用 name', async () => {
+  const s = await boot({ labels: { a: '主要帳號' } });
+  const ok = await s.login();
+  const r = await s.req('/admin/accounts', { cookie: ok.cookie });
+  assert.match(r.text, /<b>主要帳號<\/b><small>a<\/small>/);
+  assert.match(r.text, /name="name" value="a"/, '停用表單送的仍是 name');
+  const { key } = s.db.keys.create('k', 'normal');
+  const res = await s.req('/v1/accounts', { auth: key });
+  assert.equal(res.status, 200);
+  const list = JSON.parse(res.text);
+  assert.deepEqual(list.map((x) => x.name), ['a', 'b']);
+  assert.ok(!res.text.includes('主要帳號'), 'API 不回 label');
+  await s.stop();
+});
+
+test('找不到的頁面與錯誤頁用同一個版面，並帶 CSP', async () => {
+  const s = await boot();
+  const ok = await s.login();
+  const r = await s.req('/admin/nope', { cookie: ok.cookie });
+  assert.equal(r.status, 404);
+  assert.match(r.text, /找不到這一頁/);
+  assert.match(r.text, /class="sidebar"/);
+  assert.ok(r.headers.get('content-security-policy'));
   await s.stop();
 });

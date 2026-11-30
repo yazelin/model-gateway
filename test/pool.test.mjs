@@ -19,7 +19,7 @@ const usageText = (five, week, fiveReset, weekReset) => [
 ].join('\n');
 
 // 建兩個帳號（a、b）的暫存環境。每個帳號一個 HOME 與一把鎖檔。
-function setup({ names = ['a', 'b'], usage = {}, mode = {}, now } = {}) {
+function setup({ names = ['a', 'b'], usage = {}, mode = {}, now, extra = {} } = {}) {
   const root = tmp();
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
@@ -34,7 +34,7 @@ function setup({ names = ['a', 'b'], usage = {}, mode = {}, now } = {}) {
       callerHomes: { caller: '/caller/' + name }, enabled: true, mcpOff: [],
     };
   });
-  const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2 };
+  const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, ...extra };
   const db = openDb(dataDir, now ? { now } : {});
   return { root, dataDir, config, db, accounts };
 }
@@ -822,4 +822,90 @@ test('status：帳號借出或鎖被別人拿著時不等、回舊快取', async
     assert.equal(b.usage.five, 70); assert.equal(b.usageAt, at0);
     pool.returnLease(l.leaseId, { ok: true });
   } finally { await rel?.(); pool.close(); }
+});
+
+// keepOneForChat：借出後至少要留一個別的帳號能代跑文字呼叫
+test('keepOneForChat：a 五小時不足被排除、b 閒置：借 b 被拒（busy＋why keep_for_chat，retryAt＝a 的五小時重置）', async () => {
+  const t0 = Date.now();
+  const fiveReset = t0 + 2 * 3600e3;
+  const s = setup({
+    usage: { a: usageText(2, 60, fiveReset, t0 + 3 * 86400e3), b: usageText(80, 60, t0 + 3600e3, t0 + 4 * 86400e3) },
+    extra: { keepOneForChat: true },
+  });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10, waitSec: 0 });
+  assert.equal(l.leaseId, undefined);
+  assert.equal(l.reason, 'busy');
+  assert.equal(l.why, 'keep_for_chat');
+  assert.equal(l.retryAt, fiveReset);
+  assert.equal(s.db.leases.open().length, 0);
+  assert.ok(lockFree(s.accounts[1].lockFile), 'b 的鎖沒被握著');
+  pool.close();
+});
+
+test('keepOneForChat：a、b 都可用：借得到；再借第二個被拒，retryAt＝第一張借據到期', async () => {
+  const t0 = Date.now();
+  const s = setup({ extra: { keepOneForChat: true } });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10, waitSec: 0 });
+  try {
+    assert.ok(l.leaseId);
+    const l2 = await pool.lease({ keyClass: 'normal', task: '試玩2', minutes: 10, waitSec: 0 });
+    assert.equal(l2.reason, 'busy');
+    assert.equal(l2.why, 'keep_for_chat');
+    assert.ok(l2.retryAt >= t0 + 10 * 60e3 && l2.retryAt <= Date.now() + 10 * 60e3);
+  } finally {
+    pool.returnLease(l.leaseId, { ok: true });
+    pool.close();
+  }
+});
+
+test('keepOneForChat：另一個帳號正在代跑短呼叫（只被鎖住）仍算可用，借得到', async () => {
+  const s = setup({ mode: { a: 'sleep' }, extra: { keepOneForChat: true } });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const chat = withEnv({ FAKE_AGY_SLEEP: '1' }, () => pool.withAccount({ keyClass: 'normal', task: 't', run: runner([]) }));
+  await sleep(300);
+  const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10, waitSec: 0 });
+  assert.equal(l.account, 'b');
+  pool.returnLease(l.leaseId, { ok: true });
+  await chat;
+  pool.close();
+});
+
+test('keepOneForChat 沒開：a 被排除、b 閒置照樣借出 b', async () => {
+  const t0 = Date.now();
+  const s = setup({ usage: { a: usageText(2, 60, t0 + 3600e3, t0 + 3 * 86400e3) } });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10, waitSec: 0 });
+  assert.equal(l.account, 'b');
+  assert.equal(l.why, undefined);
+  pool.returnLease(l.leaseId, { ok: true });
+  pool.close();
+});
+
+test('keepOneForChat：priority 借用也照同一條規則拒絕', async () => {
+  const t0 = Date.now();
+  const fiveReset = t0 + 2 * 3600e3;
+  const s = setup({
+    usage: { a: usageText(2, 60, fiveReset, t0 + 3 * 86400e3) },
+    extra: { keepOneForChat: true },
+  });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const l = await pool.lease({ keyClass: 'priority', task: '試玩', minutes: 10, waitSec: 0 });
+  assert.equal(l.reason, 'busy');
+  assert.equal(l.why, 'keep_for_chat');
+  assert.equal(l.retryAt, fiveReset);
+  pool.close();
+});
+
+test('keepOneForChat：另一個帳號在冷卻：retryAt＝冷卻結束；停用的帳號不算', async () => {
+  const t0 = Date.now();
+  const s = setup({ names: ['a', 'b', 'c'], extra: { keepOneForChat: true } });
+  s.accounts[2].enabled = false;
+  s.db.cooldowns.set('a', t0 + 3600e3);
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const l = await pool.lease({ keyClass: 'priority', task: '試玩', minutes: 10, waitSec: 0 });
+  assert.equal(l.why, 'keep_for_chat');
+  assert.equal(l.retryAt, t0 + 3600e3);
+  pool.close();
 });

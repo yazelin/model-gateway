@@ -14,6 +14,30 @@ function fmt(tz) {
   }
 }
 
+// 用量查不到或快取過期一律視為未知（不排除）
+const freshUsage = (usage, n, now) => {
+  const x = usage[n];
+  return x && now - x.at <= STALE_MS ? x : null;
+};
+
+// 一個帳號被哪些規則排除：回傳 [{ kind, until? }]，空陣列＝可用。
+// kind：cooling（冷卻中）、five（五小時低於 min5h）、week（週額度用光）、reserve（週額度低於保留線，priority 不算）。
+// until 是該規則解除的時間（不知道就沒有）。pickOrder 與借出時的「留一個給文字呼叫」共用這一套。
+export function exclusions(n, {
+  usage = {}, cooldowns = {}, thresholds = {}, priority = false, now = Date.now(),
+}) {
+  const min5h = thresholds.min5h ?? 15;
+  const reserveWeek = thresholds.reserveWeek ?? 20;
+  const out = [];
+  if ((cooldowns[n] ?? 0) > now) out.push({ kind: 'cooling', until: cooldowns[n] });
+  const x = freshUsage(usage, n, now);
+  if (!x) return out;
+  if (x.five != null && x.five < min5h) out.push({ kind: 'five', ...(x.fiveReset ? { until: x.fiveReset } : {}) });
+  if (x.week != null && x.week <= 0) out.push({ kind: 'week', ...(x.weekReset ? { until: x.weekReset } : {}) });
+  else if (x.week != null && x.week < reserveWeek && !priority) out.push({ kind: 'reserve' });
+  return out;
+}
+
 export function pickOrder({
   accounts, usage = {}, cooldowns = {}, busy = new Set(), keyClass = 'normal',
   thresholds = {}, now = Date.now(), tz = DEFAULT_TZ,
@@ -31,10 +55,7 @@ export function pickOrder({
     .map((a) => a.name);
 
   // 用量查不到或快取過期：視為可用，沒有重置資訊就排在有資訊的後面
-  const info = (n) => {
-    const x = usage[n];
-    return x && now - x.at <= STALE_MS ? x : null;
-  };
+  const info = (n) => freshUsage(usage, n, now);
   const sortKey = (n) => {
     const x = info(n);
     return x ? [dayKey(x.weekReset), -(x.week ?? 0)] : ['9999-99-99', 0];
@@ -53,22 +74,14 @@ export function pickOrder({
   const retry = [];
   let reserveHit = false;
   let otherHit = false;
+  // 只看第一條排除原因（冷卻＞五小時＞週額度＞保留線），與原本的判斷順序一致
   const usable = names.filter((n) => {
-    if (cooling(n)) { retry.push(cooldowns[n]); otherHit = true; return false; }
-    const x = info(n);
-    if (!x) return true;
-    if (x.five != null && x.five < min5h) {
-      otherHit = true;
-      if (x.fiveReset) retry.push(x.fiveReset);
-      return false;
-    }
-    if (x.week != null && x.week <= 0) {
-      otherHit = true;
-      if (x.weekReset) retry.push(x.weekReset);
-      return false;
-    }
-    if (x.week != null && x.week < reserveWeek && !priority) { reserveHit = true; return false; }
-    return true;
+    const [first] = exclusions(n, { usage, cooldowns, thresholds: { min5h, reserveWeek }, priority, now });
+    if (!first) return true;
+    if (first.kind === 'reserve') { reserveHit = true; return false; }
+    otherHit = true;
+    if (first.until) retry.push(first.until);
+    return false;
   });
 
   if (usable.length) return { order: busyLast(usable.sort(sorter)) };

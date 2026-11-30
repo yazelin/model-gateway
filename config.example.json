@@ -1,0 +1,30 @@
+{
+  "port": 8790,
+  "accounts": [
+    {
+      "name": "a",
+      "provider": "agy",
+      "home": "/data/homes/a",
+      "lockFile": "/data/locks/a.lock",
+      "callerHomes": { "caller-1": "/data/callers/caller-1/a" },
+      "mcpOff": ["story-tools", "browser-tools", "remote-desktop"],
+      "enabled": true
+    },
+    {
+      "name": "b",
+      "provider": "agy",
+      "home": "/data/homes/b",
+      "lockFile": "/data/locks/b.lock",
+      "callerHomes": {},
+      "mcpOff": ["story-tools", "browser-tools", "remote-desktop"],
+      "enabled": true
+    }
+  ],
+  "thresholds": { "min5h": 15, "reserveWeek": 20 },
+  "retentionDays": 7,
+  "dataDir": "/app/data",
+  "lockWaitSec": 60,
+  "publicPrefix": "",
+  "trustedProxies": ["127.0.0.1", "::1/128", "172.16.0.0/12"],
+  "admin": { "user": "admin", "passwordHash": "", "sessionSecret": "" }
+}

@@ -1,0 +1,172 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { openDb } from '../src/db.mjs';
+import { loadConfig } from '../src/config.mjs';
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mg-'));
+
+test('建金鑰回明文，用明文查得到，停用後查不到，庫裡只有雜湊', () => {
+  const dir = tmp();
+  const db = openDb(dir);
+  const { id, key } = db.keys.create('測試', 'priority');
+  assert.ok(key.length >= 32);
+  const who = db.keys.lookup(key);
+  assert.equal(who.id, id);
+  assert.equal(who.name, '測試');
+  assert.equal(who.class, 'priority');
+  assert.equal(db.keys.lookup('不存在'), null);
+  const row = db.keys.list().find((k) => k.id === id);
+  assert.ok(!JSON.stringify(row).includes(key));
+  db.keys.setEnabled(id, false);
+  assert.equal(db.keys.lookup(key), null);
+  db.close();
+});
+
+test('金鑰等級只收 priority 與 normal', () => {
+  const db = openDb(tmp());
+  assert.throws(() => db.keys.create('x', 'vip'));
+  db.close();
+});
+
+test('requests 超過保留天數的在下一次寫入後被刪', () => {
+  let now = Date.parse('2026-01-10T00:00:00Z');
+  const db = openDb(tmp(), { retentionDays: 7, now: () => now });
+  const old = now - 8 * 86400e3;
+  db.requests.add({ at: old, task: 'old', kind: 'chat', ok: 1 });
+  now = old + 1000;
+  db.requests.add({ at: now, task: 'old2', kind: 'chat', ok: 1 });
+  assert.equal(db.requests.list().length, 2);
+  now = Date.parse('2026-01-10T00:00:00Z');
+  db.requests.add({ at: now, task: 'new', kind: 'chat', ok: 1, prompt: 'p', response: 'r' });
+  const rows = db.requests.list();
+  assert.deepEqual(rows.map((r) => r.task), ['new']);
+  assert.equal(rows[0].prompt, 'p');
+  db.close();
+});
+
+test('資料庫檔權限是 600', () => {
+  const dir = tmp();
+  const db = openDb(dir);
+  db.close();
+  const f = fs.readdirSync(dir).find((n) => n.endsWith('.db'));
+  assert.ok(f);
+  assert.equal(fs.statSync(path.join(dir, f)).mode & 0o777, 0o600);
+});
+
+test('leases、cooldowns、settings 基本存取', () => {
+  const db = openDb(tmp());
+  const id = db.leases.start({ key_id: 1, task: 't', account: 'a', where: 'x', minutes: 10 });
+  assert.equal(db.leases.open().length, 1);
+  db.leases.finish(id, 'returned');
+  assert.equal(db.leases.open().length, 0);
+  db.cooldowns.set('a', 5000);
+  assert.equal(db.cooldowns.get('a'), 5000);
+  assert.equal(db.cooldowns.get('b'), null);
+  db.settings.set('min5h', 20);
+  assert.equal(db.settings.get('min5h'), 20);
+  assert.equal(db.settings.get('nope', 7), 7);
+  db.close();
+});
+
+test('loadConfig 讀 example 並補預設值', () => {
+  const c = loadConfig(new URL('../config.example.json', import.meta.url).pathname);
+  assert.equal(c.port, 8790);
+  assert.equal(c.accounts[0].provider, 'agy');
+  assert.deepEqual(c.thresholds, { min5h: 15, reserveWeek: 20 });
+  assert.equal(c.retentionDays, 7);
+  assert.ok(Array.isArray(c.accounts[0].mcpOff) && c.accounts[0].mcpOff.length > 0, '範例檔寫出 mcpOff');
+});
+
+test('loadConfig 缺欄位補預設，壞帳號丟錯', () => {
+  const dir = tmp();
+  const p = path.join(dir, 'c.json');
+  fs.writeFileSync(p, JSON.stringify({ accounts: [{ name: 'a', home: '/h', lockFile: '/l' }] }));
+  const c = loadConfig(p);
+  assert.equal(c.port, 8790);
+  assert.equal(c.accounts[0].enabled, true);
+  assert.deepEqual(c.accounts[0].callerHomes, {});
+  assert.deepEqual(c.accounts[0].mcpOff, []);
+  assert.equal(c.dataDir, './data');
+  assert.equal(c.lockWaitSec, 60);
+  fs.writeFileSync(p, JSON.stringify({ accounts: [{ name: 'a' }] }));
+  assert.throws(() => loadConfig(p));
+});
+
+test('寫入後 .db、-wal、-shm 權限都是 600', () => {
+  const dir = tmp();
+  const db = openDb(dir);
+  db.keys.create('k', 'normal');
+  db.requests.add({ task: 't', kind: 'chat', ok: 1 });
+  const files = fs.readdirSync(dir);
+  assert.ok(files.some((n) => n.endsWith('-wal')) && files.some((n) => n.endsWith('-shm')));
+  for (const n of files) assert.equal(fs.statSync(path.join(dir, n)).mode & 0o777, 0o600, n);
+  db.close();
+});
+
+test('只呼叫 list 也會清掉過期紀錄，且位元組不殘留', () => {
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const dir = tmp();
+  const db = openDb(dir, { now: () => now });
+  db.requests.add({ task: 't', kind: 'chat', ok: 1, prompt: '機密提示甲', response: 'r' });
+  now += 8 * 86400e3;
+  assert.equal(db.requests.list().length, 0);
+  db.keys.create('k', 'normal');
+  const raw = new DatabaseSync(path.join(dir, 'gateway.db'));
+  assert.equal(raw.prepare("SELECT count(*) c FROM requests WHERE prompt LIKE '%機密提示甲%'").get().c, 0);
+  raw.close();
+  const needle = Buffer.from('機密提示甲');
+  for (const n of fs.readdirSync(dir)) {
+    assert.ok(!fs.readFileSync(path.join(dir, n)).includes(needle), n);
+  }
+  db.close();
+});
+
+test('leases 記歸還的 ms；舊資料庫沒有 ms 欄位時自動補上', () => {
+  const dir = tmp();
+  const old = new DatabaseSync(path.join(dir, 'gateway.db'));
+  old.exec('CREATE TABLE leases (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, key_id INTEGER, task TEXT, account TEXT, "where" TEXT, minutes INTEGER, returned_at INTEGER, outcome TEXT)');
+  old.exec("INSERT INTO leases (at, account, minutes) VALUES (1, 'a', 5)");
+  old.close();
+  const db = openDb(dir);
+  db.leases.finish(1, 'ok', 1234);
+  const id = db.leases.start({ account: 'b', minutes: 5 });
+  db.leases.finish(id, 'timeout');
+  const rows = db.leases.list();
+  assert.equal(rows.find((r) => r.id === 1).ms, 1234);
+  assert.equal(rows.find((r) => r.id === id).ms, null);
+  db.close();
+});
+
+test('keys.delete 刪掉金鑰', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbdel-'));
+  const db = openDb(dir);
+  const { id, key } = db.keys.create('k', 'normal');
+  db.keys.delete(id);
+  assert.equal(db.keys.lookup(key), null);
+  assert.equal(db.keys.list().length, 0);
+  db.close();
+});
+
+test('requests.countByKeySince 只算 chat/lease、依金鑰分組', () => {
+  const db = openDb(fs.mkdtempSync(path.join(os.tmpdir(), 'dbcnt-')));
+  const t = Date.now();
+  db.requests.add({ key_id: 1, kind: 'chat', at: t, prompt: 'p' });
+  db.requests.add({ key_id: 1, kind: 'lease', at: t });
+  db.requests.add({ key_id: 1, kind: 'report', at: t });
+  db.requests.add({ key_id: 2, kind: 'chat', at: t });
+  assert.deepEqual(db.requests.countByKeySince(t - 1000), [{ key_id: 1, count: 2 }, { key_id: 2, count: 1 }]);
+  assert.deepEqual(db.requests.countByKeySince(t + 1000), []);
+  db.close();
+});
+
+test('publicPrefix 不合法就拒絕載入', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-'));
+  const load = (prefix) => { const f = path.join(dir, 'c.json'); fs.writeFileSync(f, JSON.stringify({ publicPrefix: prefix })); return loadConfig(f); };
+  assert.equal(load('/gateway/').publicPrefix, '/gateway');
+  assert.equal(load('').publicPrefix, '');
+  for (const bad of ['gateway', '/a b', '//x', '/x"><script>', '/a/../b/<']) assert.throws(() => load(bad), /publicPrefix/);
+});

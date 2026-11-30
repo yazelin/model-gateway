@@ -1,0 +1,8 @@
+{
+  "name": "model-gateway",
+  "version": "0.1.0",
+  "description": "管理多個 CLI 模型帳號的通用閘道",
+  "type": "module",
+  "license": "MIT",
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}

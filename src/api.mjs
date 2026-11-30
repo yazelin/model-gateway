@@ -1,0 +1,189 @@
+// HTTP API（node:http）：金鑰驗證、聊天代跑、借還帳號、用量回報、帳號狀態。
+// 公開回應不含 privateDetail／privateText、任何路徑或 home；console 只印單行且不含提示與金鑰。
+import http from 'node:http';
+import { createAdmin } from './admin.mjs';
+
+const MAX_BODY = 1024 * 1024; // 請求本體上限 1 MB
+const DEFAULT_WAIT = 60;
+const MAX_WAIT = 120;
+const DEFAULT_TIMEOUT = 180;
+const MAX_TIMEOUT = 300;
+
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const clamp = (v, lo, hi, def) => { const n = num(v); return n === null ? def : Math.min(hi, Math.max(lo, n)); };
+const str = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : null);
+
+export function createApi({ config, db, pool, provider, now = Date.now }) {
+  const bin = provider?.bin;
+  const admin = createAdmin({ config, db, pool, now });
+
+  function send(res, status, obj) {
+    if (res.writableEnded || res.destroyed) return;
+    const body = JSON.stringify(obj);
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+  }
+
+  // 讀 JSON 本體；超過 1 MB 回 'too_large'，壞 JSON 回 'bad_json'，空本體視為 {}
+  function readBody(req) {
+    return new Promise((resolve) => {
+      const chunks = [];
+      let size = 0, over = false;
+      req.on('data', (c) => {
+        size += c.length;
+        if (over) return;
+        if (size > MAX_BODY) { over = true; chunks.length = 0; resolve({ error: 'too_large' }); return; }
+        chunks.push(c);
+      });
+      req.on('end', () => {
+        if (over) return;
+        const t = Buffer.concat(chunks).toString('utf8');
+        if (!t.trim()) return resolve({ body: {} });
+        try {
+          const b = JSON.parse(t);
+          resolve(b && typeof b === 'object' && !Array.isArray(b) ? { body: b } : { error: 'bad_json' });
+        } catch { resolve({ error: 'bad_json' }); }
+      });
+      req.on('error', () => resolve({ error: 'aborted' }));
+      req.on('close', () => resolve({ error: 'aborted' })); // 已 resolve 則無效
+    });
+  }
+
+  // 閘道自己決定的結果：一律 429
+  const gatewayReason = (r) => ({ ok: false, reason: r.reason, ...(r.retryAt !== undefined && r.retryAt !== null ? { retryAt: r.retryAt } : {}) });
+  const isGatewayReason = (x) => x === 'reserve' || x === 'unavailable' || x === 'busy';
+
+  function log(row) {
+    try { db.requests.add(row); } catch { console.error('[api] 寫入請求紀錄失敗'); }
+  }
+
+  async function chat(req, res, id, body, signal) {
+    const { prompt, model } = body;
+    if (typeof prompt !== 'string' || !prompt || typeof model !== 'string' || !model) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const task = str(body.task) ?? 'chat';
+    const timeoutSec = clamp(body.timeoutSec, 1, MAX_TIMEOUT, DEFAULT_TIMEOUT);
+    const waitSec = clamp(body.waitSec, 0, MAX_WAIT, DEFAULT_WAIT);
+    const schema = body.schema == null ? undefined : typeof body.schema === 'string' ? body.schema : JSON.stringify(body.schema);
+    const t0 = now();
+    const r = await pool.withAccount({
+      keyClass: id.class, task, waitSec, signal,
+      run: (acc) => provider.chat({ bin, home: acc.home, model, prompt, schema, timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }),
+    });
+    const ms = now() - t0;
+    const base = { key_id: id.id, task, provider: 'agy', kind: 'chat', ms, prompt };
+    if (r.reason === 'aborted') { log({ ...base, account: r.account, ok: 0, reason: 'aborted' }); return; }
+    if (r.ok) {
+      log({ ...base, account: r.account, ok: 1, response: r.text });
+      return send(res, 200, { ok: true, text: r.text, ...(r.json !== undefined ? { json: r.json } : {}), account: r.account, ms });
+    }
+    log({ ...base, account: r.account, ok: 0, reason: r.reason, response: r.privateText ?? r.privateDetail ?? r.detail ?? null });
+    if (r.reason === 'bad_output') return send(res, 200, { ok: false, reason: 'bad_output' });
+    if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
+    if (r.reason === 'all_failed') return send(res, 502, { ok: false, reason: 'all_failed' });
+    return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
+  }
+
+  async function lease(req, res, id, body, signal) {
+    const task = str(body.task) ?? 'lease';
+    const minutes = clamp(body.minutes, 1, 24 * 60, 30);
+    const waitSec = clamp(body.waitSec, 0, MAX_WAIT, DEFAULT_WAIT);
+    const where = str(body.where);
+    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal });
+    const base = { key_id: id.id, task, kind: 'lease', account: r.account };
+    if (r.reason === 'aborted') { log({ ...base, ok: 0, reason: 'aborted' }); return; }
+    if (r.leaseId !== undefined) {
+      if (signal.aborted) { pool.returnLease(r.leaseId, { ok: false }); log({ ...base, ok: 0, reason: 'aborted' }); return; }
+      log({ ...base, ok: 1 });
+      return send(res, 200, { leaseId: r.leaseId, account: r.account, homes: r.homes });
+    }
+    log({ ...base, ok: 0, reason: r.reason });
+    if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
+    return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
+  }
+
+  function returnLease(req, res, id, body, leaseId) {
+    // 只有借出時用的那把金鑰能歸還，別的金鑰回 403 not_owner
+    const r = pool.returnLease(leaseId, { ok: body.ok !== false, ms: body.ms, keyId: id.id });
+    log({ key_id: id.id, task: `return:${leaseId}`, kind: 'lease', ms: num(body.ms), ok: r.ok ? 1 : 0, reason: r.ok ? 'return' : r.reason });
+    if (r.ok) return send(res, 200, { ok: true });
+    return send(res, r.reason === 'not_found' ? 404 : r.reason === 'not_owner' ? 403 : 409, { ok: false, reason: r.reason });
+  }
+
+  function report(req, res, id, body) {
+    log({ key_id: id.id, task: str(body.task), provider: str(body.provider, 50), account: str(body.account, 50), kind: 'report', ms: num(body.ms), ok: body.ok === false ? 0 : 1 });
+    send(res, 200, { ok: true });
+  }
+
+  function accounts(res) {
+    const t = now();
+    send(res, 200, pool.status().map((s) => ({
+      name: s.name,
+      enabled: s.enabled,
+      five: s.usage?.five ?? null,
+      week: s.usage?.week ?? null,
+      fiveReset: s.usage?.fiveReset ?? null,
+      weekReset: s.usage?.weekReset ?? null,
+      usageAgeMin: s.usageAt ? Math.round((t - s.usageAt) / 60000) : null,
+      cooling: !!(s.coolUntil && s.coolUntil > t),
+      coolUntil: s.coolUntil ?? null,
+      leased: s.leased,
+      leaseTask: s.leaseTask,
+    })));
+  }
+
+  const inflight = new Set(); // 進行中的請求：{ ac, done }
+  const server = http.createServer((req, res) => {
+    const ac = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) ac.abort(); });
+    const entry = { ac };
+    entry.done = handle(req, res, ac).finally(() => inflight.delete(entry));
+    inflight.add(entry);
+  });
+
+  // 關機：不再收新連線、中止所有進行中的呼叫、最多等 waitMs 讓子程序被殺、MCP 還原
+  async function shutdown(waitMs = 10000) {
+    server.close();
+    for (const e of inflight) e.ac.abort();
+    let timer;
+    await Promise.race([
+      Promise.allSettled([...inflight].map((e) => e.done)),
+      new Promise((r) => { timer = setTimeout(r, waitMs); }),
+    ]);
+    clearTimeout(timer);
+    server.closeAllConnections?.();
+  }
+
+  async function handle(req, res, ac) {
+    try {
+      const url = new URL(req.url, 'http://x');
+      const p = url.pathname;
+      if (req.method === 'GET' && p === '/health') return send(res, 200, { status: 'ok' });
+      if (p === '/admin' || p.startsWith('/admin/')) return await admin.handle(req, res, p);
+      if (!p.startsWith('/v1/')) return send(res, 404, { ok: false, reason: 'not_found' });
+      const m = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+      const id = m ? db.keys.lookup(m[1].trim()) : null;
+      if (!id) return send(res, 401, { ok: false, reason: 'unauthorized' });
+
+      if (req.method === 'GET' && p === '/v1/accounts') return accounts(res);
+
+      const ret = /^\/v1\/lease\/(\d+)\/return$/.exec(p);
+      const known = req.method === 'POST' && (p === '/v1/chat' || p === '/v1/lease' || p === '/v1/usage/report' || ret);
+      if (!known) return send(res, 404, { ok: false, reason: 'not_found' });
+
+      const b = await readBody(req);
+      if (b.error === 'aborted') return;
+      if (b.error === 'too_large') { res.setHeader('connection', 'close'); return send(res, 413, { ok: false, reason: 'too_large' }); }
+      if (b.error) return send(res, 400, { ok: false, reason: 'bad_json' });
+
+      if (p === '/v1/chat') return await chat(req, res, id, b.body, ac.signal);
+      if (p === '/v1/lease') return await lease(req, res, id, b.body, ac.signal);
+      if (p === '/v1/usage/report') return report(req, res, id, b.body);
+      return returnLease(req, res, id, b.body, Number(ret[1]));
+    } catch {
+      console.error('[api] 內部錯誤');
+      send(res, 500, { ok: false, reason: 'internal' });
+    }
+  }
+
+  return { server, shutdown, close: () => server.closeAllConnections?.() };
+}

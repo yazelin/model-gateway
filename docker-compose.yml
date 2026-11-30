@@ -1,0 +1,54 @@
+# 範例 compose：閘道放在既有的 docker nginx 後面，加入事先建好的外部網路 nginx_bridge_network。
+# 以下所有主機路徑（/srv/model-gateway/...、/srv/agy-homes/...、/srv/agy-locks、/opt/agy/bin）都只是範例，
+# 部署時請換成你自己的路徑，並確認這些資料夾的擁有者是 UID／GID 對應的使用者。
+
+services:
+  model-gateway:
+    build:
+      context: .
+      args:
+        # 要跟主機上擁有 home 資料夾與鎖檔的使用者一致（預設 1000）
+        # 寫進同一資料夾的 .env（APP_UID=1000、APP_GID=1000）
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    container_name: model-gateway
+    restart: unless-stopped
+    # 關機時閘道先中止進行中的呼叫、等 agy 被殺、還原 MCP（最多 10 秒）再放鎖；給它 30 秒收尾，不要被提早強制結束
+    stop_grace_period: 30s
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    environment:
+      GATEWAY_CONFIG: /app/conf/config.json
+    # 只綁本機：要從外面連請走 nginx（見 deploy/nginx-location.example），不要改成對外開放
+    ports:
+      - "127.0.0.1:8790:8790"
+    volumes:
+      # 設定檔資料夾（唯讀）：資料夾裡放 config.json（先 cp config.example.json 再改）。
+      # 掛資料夾不掛單檔，原因同鎖檔：主機上檔案被換掉後，單檔掛載會停在舊檔。
+      # 設定檔裡的路徑是「容器內」的路徑，要跟下面掛載的目的地一致。
+      - /srv/model-gateway/conf:/app/conf:ro
+      # 資料庫與狀態（讀寫）：config 的 dataDir 要指到這裡（/app/data）
+      - /srv/model-gateway/data:/app/data
+      # 每個帳號的 home（讀寫，agy 要在裡面寫工作階段並更新登入資訊）。
+      # 每個帳號一個資料夾，config 的 accounts[].home 指到對應的容器內路徑。
+      - /srv/agy-homes/a:/data/homes/a
+      - /srv/agy-homes/b:/data/homes/b
+      # 若有 callerHomes，把呼叫端用的那份 home 也掛進來（沒有就刪掉這行）
+      # - /srv/agy-homes/callers:/data/callers
+      # 鎖檔：掛「放鎖檔的整個資料夾」，不要只掛單一檔案。
+      # 只掛檔案時，主機上的檔案被刪掉重建後，容器裡看到的還是舊檔，兩邊鎖的不是同一個檔，互斥會悄悄失效。
+      # 鎖檔要事先在主機上建好（例如 touch /srv/agy-locks/a.lock /srv/agy-locks/b.lock），
+      # 主機上其他要用同一帳號的程序，也 flock 同一個檔。
+      - /srv/agy-locks:/data/locks
+      # agy 程式所在資料夾（唯讀）：映像不內建 agy，從主機掛進來；Dockerfile 已把 /opt/agy/bin 放進 PATH。
+      # 請放真的 agy 執行檔所在的資料夾，並確認它在容器（Debian）裡跑得起來。
+      - /opt/agy/bin:/opt/agy/bin:ro
+    networks:
+      - nginx_bridge_network
+
+# 這個外部網路要事先建好。nginx 從這個網路的網段連到閘道，
+# config 的 trustedProxies 要包含該網段，否則所有訪客會被當成同一個 IP。
+# 查網段：docker network inspect nginx_bridge_network（看 IPAM.Config 的 Subnet）；
+# 新建時也可固定網段：docker network create --subnet 172.30.0.0/24 nginx_bridge_network
+networks:
+  nginx_bridge_network:
+    external: true

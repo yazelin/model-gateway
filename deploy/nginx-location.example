@@ -1,0 +1,19 @@
+# 放進 nginx 的 server 區塊（要 HTTPS）。閘道所在的容器要跟 nginx 在同一個 docker 網路
+# （docker-compose.yml 已加入 nginx_bridge_network），所以可以用容器名稱 model-gateway 連。
+#
+# 設定檔 config.json 的 publicPrefix 一定要設成 "/gateway"，
+# 否則管理頁的連結、表單、轉址與 cookie 路徑都不會帶前綴。
+location /gateway/ {
+    # proxy_pass 結尾的斜線不能省：nginx 會把 /gateway/ 這個前綴去掉再轉給閘道
+    proxy_pass http://model-gateway:8790/;
+
+    # 用覆寫（不是附加），閘道只在對端是 trustedProxies 裡的位址時才採用這個值；
+    # 不要改成 $proxy_add_x_forwarded_for 這類可被用戶端偽造的寫法
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Host $host;
+
+    # 一次聊天可能跑好幾分鐘
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+    proxy_buffering off;
+}

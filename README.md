@@ -63,6 +63,7 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 | `retentionDays` | 請求紀錄保留天數，過期自動刪 | `7` |
 | `dataDir` | 資料庫與暫存狀態資料夾（要可寫），資料庫檔權限 600；容器部署請填 `/app/data`，與 compose 掛載一致 | `./data` |
 | `lockWaitSec` | 代跑時等一把鎖最多幾秒，等不到換下一個帳號 | `60` |
+| `keepOneForChat` | `true` 時，借出（`/v1/lease`，含 `priority` 金鑰）只在「借出後還留著至少一個別的啟用帳號能代跑文字呼叫」時才成功。能代跑＝不在冷卻、沒被借出、五小時剩餘不低於 `min5h`（或未知）、週額度大於 0（或未知）；只是正在代跑一次短呼叫的帳號算能代跑。不符合就回 429 `busy`，帶 `why: "keep_for_chat"` 與 `retryAt`（別的帳號最早恢復的時間：借據到期、冷卻結束或額度重置；不知道就 60 秒後） | `false` |
 | `publicPrefix` | 放在反向代理子路徑時填，例如 `/gateway`（只接受 `/` 開頭、每段限英數與 `._~-`，不合法拒絕啟動）；所有連結、表單、轉址與 cookie 路徑都帶這個前綴，cookie 加 Secure | 空字串 |
 | `trustedProxies` | 對端位址符合這個清單，才採用 `X-Real-IP` 當用戶端 IP。每項可為精確 IP 或 CIDR（IPv4、IPv6 皆可，例如 `172.16.0.0/12`、`::1/128`）。**放在 docker 的 nginx 後面時，nginx 是從 docker 網段（常見 172.x）連進來的，只留 loopback 的話所有訪客會被當成同一個 IP**，請加上該網路的網段（用 `docker network inspect nginx_bridge_network` 查 Subnet，或用 `docker network create --subnet` 固定網段）。 | `["127.0.0.1","::1"]` |
 | `admin.user` | 管理頁帳號 | `admin` |

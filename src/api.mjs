@@ -114,9 +114,10 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
     send(res, 200, { ok: true });
   }
 
-  function accounts(res) {
+  async function accounts(res) {
+    const st = await pool.status();
     const t = now();
-    send(res, 200, pool.status().map((s) => ({
+    send(res, 200, st.map((s) => ({
       name: s.name,
       enabled: s.enabled,
       five: s.usage?.five ?? null,
@@ -164,7 +165,7 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
       const id = m ? db.keys.lookup(m[1].trim()) : null;
       if (!id) return send(res, 401, { ok: false, reason: 'unauthorized' });
 
-      if (req.method === 'GET' && p === '/v1/accounts') return accounts(res);
+      if (req.method === 'GET' && p === '/v1/accounts') return await accounts(res);
 
       const ret = /^\/v1\/lease\/(\d+)\/return$/.exec(p);
       const known = req.method === 'POST' && (p === '/v1/chat' || p === '/v1/lease' || p === '/v1/usage/report' || ret);

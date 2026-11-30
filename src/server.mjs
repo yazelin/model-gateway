@@ -9,7 +9,7 @@ import * as agy from './providers/agy.mjs';
 const config = loadConfig();
 const db = openDb(config.dataDir, { retentionDays: config.retentionDays });
 const provider = { ...agy };
-const pool = await createPool({ config, db, provider, autoSweep: false });
+const pool = await createPool({ config, db, provider, autoSweep: false, autoRefresh: true });
 const api = createApi({ config, db, pool, provider });
 
 db.requests.purge();

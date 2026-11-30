@@ -232,11 +232,12 @@ read -rs PW; printf '%s' "$PW" | node src/hash-password.mjs
 
 ### 安全與子路徑
 
-- session cookie 為 HttpOnly、SameSite=Lax，內容是時間戳記加 HMAC-SHA256 簽章，12 小時過期；`Path` 為 `<publicPrefix>/admin`。
+- session cookie 為 HttpOnly、SameSite=Lax，內容是時間戳記、隨機 sid 加 HMAC-SHA256 簽章；`Path` 為 `<publicPrefix>/admin`。登入頁勾「記住我 30 天」就是 30 天，沒勾是 1 天。
+- session 存在資料庫的 `admin_sessions` 表，只存 sid 的 SHA-256 與到期時間，不存明文；重啟閘道後仍然有效。簽章對、資料庫裡也有這筆且還沒到期才算登入。過期的列在登入時、啟動時與之後每小時清掉。
 - 表單都帶 CSRF token（由 session 衍生），錯誤回 403。
 - 同一個 IP 10 分鐘內登入失敗 10 次就回 429；全站 10 分鐘內失敗 100 次也一律回 429（最後防線），同時比對密碼的請求最多 4 個。計數在比對密碼之前就先記，並行猜密碼繞不過去。
 - 用戶端 IP 預設是連線的對端位址；只有對端在設定檔 `trustedProxies`（預設 `["127.0.0.1","::1"]`）裡，才採用 `X-Real-IP`。放在 nginx 後面時，nginx 要設 `proxy_set_header X-Real-IP $remote_addr;`，否則所有人看起來是同一個 IP。
-- 登出會在伺服器端作廢 session（重啟閘道也會讓所有人登出）。
+- 登出會刪掉資料庫裡那一筆，舊 cookie 立刻失效。要讓所有人登出，換掉 `admin.sessionSecret` 或清空 `admin_sessions` 表。
 - `publicPrefix` 只接受 `/gateway` 這類格式（每段限英數與 `._~-`），不合法就拒絕啟動。
 - 管理頁回應帶 `Cache-Control: no-store`、`X-Frame-Options: DENY` 與 Content-Security-Policy：`default-src 'none'`，樣式只放行頁面裡那一份 `<style>`（以 SHA-256 雜湊比對），不放行任何腳本，圖片只允許 `data:`（分頁圖示），表單只能送回同一個來源。所以頁面不用 `style` 屬性與 `onclick`，條狀圖與圖表都用 SVG 屬性畫。
 - 新建的金鑰明文只在建立當下那一次回應顯示，之後列表只看得到前 8 個字元。

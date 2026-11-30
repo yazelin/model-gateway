@@ -158,7 +158,7 @@ test('重開後：沒過期的借據重新拿鎖並握到歸還；歸還成功�
     await pool2.ready;
     assert.equal(lockFree(s.accounts[0].lockFile), false, '重開後仍握著 a 的鎖');
     assert.equal(s.db.leases.open().length, 1, '借據還開著');
-    assert.equal(pool2.status().find((x) => x.name === 'a').leased, true);
+    assert.equal((await pool2.status()).find((x) => x.name === 'a').leased, true);
     const r = await pool2.withAccount({ keyClass: 'normal', task: 't', run: runner([]), waitSec: 0 });
     assert.equal(r.account, 'b', 'a 不會再交給別人');
     assert.deepEqual(pool2.returnLease(l.leaseId, { ok: true, ms: 5, keyId: 7 }), { ok: true });
@@ -196,7 +196,7 @@ test('重開後：重新拿鎖之前不交出那個帳號；拿到後照原本�
   t += 3 * 60e3;
   const pool2 = await createPool({ config: { ...s.config, lockWaitSec: 10 }, db: s.db, provider, now });
   try {
-    assert.equal(pool2.status().find((x) => x.name === 'a').restoring, true);
+    assert.equal((await pool2.status()).find((x) => x.name === 'a').restoring, true);
     const l2 = await pool2.lease({ keyClass: 'normal', task: 'x', minutes: 5, waitSec: 0 });
     assert.equal(l2.account, 'b');
     pool2.returnLease(l2.leaseId, { ok: true });
@@ -440,7 +440,7 @@ test('持有者死掉：借據記 lock_lost、狀態不再顯示借出', async (
     process.kill(cat, 'SIGKILL');
     await sleep(300);
     assert.equal(s.db.leases.list()[0].outcome, 'lock_lost');
-    assert.equal(pool.status().find((x) => x.name === 'a').leased, false);
+    assert.equal((await pool.status()).find((x) => x.name === 'a').leased, false);
     assert.deepEqual(pool.returnLease(l.leaseId, { ok: true }), { ok: false, reason: 'lock_lost' });
   } finally { pool.close(); }
 });
@@ -590,7 +590,7 @@ test('啟動還原在背景跑：還原完之前不交出那個帳號', async ()
     const pool = await createPool({ config: { ...s.config, lockWaitSec: 10 }, db: s.db, provider });
     try {
       assert.ok(Date.now() - t0 < 1000, 'createPool 不等還原');
-      assert.equal(pool.status().find((x) => x.name === 'a').restoring, true);
+      assert.equal((await pool.status()).find((x) => x.name === 'a').restoring, true);
       const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 5, waitSec: 0 });
       assert.equal(l.account, 'b');
       pool.returnLease(l.leaseId, { ok: true });
@@ -598,7 +598,7 @@ test('啟動還原在背景跑：還原完之前不交出那個帳號', async ()
       await pool.ready;
       assert.equal(fs.existsSync(stateFile), false);
       assert.deepEqual(JSON.parse(fs.readFileSync(mcp, 'utf8')), { s1: 'enabled' });
-      assert.equal(pool.status().find((x) => x.name === 'a').restoring, false);
+      assert.equal((await pool.status()).find((x) => x.name === 'a').restoring, false);
     } finally { pool.close(); await relA(); }
   });
 });
@@ -730,4 +730,52 @@ test('收回後才到的歸還：別的金鑰回 not_owner，借出的金鑰回 
     assert.deepEqual(pool.returnLease(l.leaseId, { ok: true, keyId: 2 }), { ok: false, reason: 'not_owner' });
     assert.deepEqual(pool.returnLease(l.leaseId, { ok: true, keyId: 1 }), { ok: false, reason: 'reclaimed' });
   } finally { pool.close(); }
+});
+
+test('status：快取過期且帳號閒置時順手更新額度', async () => {
+  let t = Date.now();
+  const now = () => t;
+  const s = setup({ now });
+  const homeA = s.accounts[0].home;
+  fs.writeFileSync(path.join(homeA, 'fake-usage.txt'), usageText(80, 60, t + 3600e3, t + 86400e3));
+  const pool = await createPool({ config: s.config, db: s.db, provider, now });
+  try {
+    assert.equal((await pool.usage('a')).five, 80);
+    fs.writeFileSync(path.join(homeA, 'fake-usage.txt'), usageText(30, 60, t + 3600e3, t + 86400e3));
+    t += 60e3;
+    const fresh = (await pool.status()).find((x) => x.name === 'a');
+    assert.equal(fresh.usage.five, 80, '2 分鐘內不重查');
+    t += 3 * 3600e3; // 好幾個小時沒人挑這個帳號
+    const st = (await pool.status()).find((x) => x.name === 'a');
+    assert.equal(st.usage.five, 30, '過期就重查');
+    assert.equal(st.usageAt, t);
+  } finally { pool.close(); }
+});
+
+test('status：帳號借出或鎖被別人拿著時不等、回舊快取', async () => {
+  let t = Date.now();
+  const now = () => t;
+  const s = setup({ now });
+  const [A, B] = s.accounts;
+  fs.writeFileSync(path.join(A.home, 'fake-usage.txt'), usageText(80, 60, t + 3600e3, t + 86400e3));
+  fs.writeFileSync(path.join(B.home, 'fake-usage.txt'), usageText(70, 60, t + 3600e3, t + 86400e3));
+  const pool = await createPool({ config: s.config, db: s.db, provider, now });
+  let rel;
+  try {
+    await pool.usage('a'); await pool.usage('b');
+    const at0 = t;
+    fs.writeFileSync(path.join(A.home, 'fake-usage.txt'), usageText(10, 60, t + 3600e3, t + 86400e3));
+    fs.writeFileSync(path.join(B.home, 'fake-usage.txt'), usageText(10, 60, t + 3600e3, t + 86400e3));
+    const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10 });
+    assert.equal(l.account, 'a');
+    rel = await holdExternally(B.lockFile);
+    t += 3 * 3600e3;
+    const t0 = Date.now();
+    const st = await pool.status();
+    assert.ok(Date.now() - t0 < 1500, '不等鎖');
+    const a = st.find((x) => x.name === 'a'), b = st.find((x) => x.name === 'b');
+    assert.equal(a.usage.five, 80); assert.equal(a.usageAt, at0);
+    assert.equal(b.usage.five, 70); assert.equal(b.usageAt, at0);
+    pool.returnLease(l.leaseId, { ok: true });
+  } finally { await rel?.(); pool.close(); }
 });

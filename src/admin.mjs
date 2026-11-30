@@ -2,7 +2,7 @@
 import { makeTrustMatcher } from './cidr.mjs';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
-import { layout, esc } from './views/layout.mjs';
+import { layout, esc, CSP, SERIES_COLORS } from './views/layout.mjs';
 import * as V from './views/pages.mjs';
 
 const scrypt = promisify(crypto.scrypt);
@@ -48,7 +48,7 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
 
   const headers = (extra = {}) => ({ 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff', ...extra });
   const html = (res, status, body) => {
-    res.writeHead(status, headers({ 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(body) }));
+    res.writeHead(status, headers({ 'content-type': 'text/html; charset=utf-8', 'content-security-policy': CSP, 'content-length': Buffer.byteLength(body) }));
     res.end(body);
   };
   const redirect = (res, to, extra = {}) => { res.writeHead(302, headers({ location: base + to, ...extra })); res.end(); };
@@ -140,7 +140,9 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
     return redirect(res, '/admin', { 'set-cookie': `mg_session=${newSession()}; ${cookieAttrs}; Max-Age=${SESSION_MS / 1000}` });
   }
 
-  const keyNames = () => new Map(db.keys.list().map((k) => [k.id, k.name]));
+  const keyMap = () => new Map(db.keys.list().map((k) => [k.id, k]));
+  const labels = () => new Map((config.accounts ?? []).filter((a) => a.label).map((a) => [a.name, a.label]));
+  const colors = () => new Map((config.accounts ?? []).map((a, i) => [a.name, `s${i % SERIES_COLORS.length}`]));
   const thresholds = () => ({ ...config.thresholds, ...(db.settings.get('thresholds') || {}) });
 
   function dayStart(t) {
@@ -153,21 +155,47 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
 
   function todayUsage() {
     const names = new Map(db.keys.list().map((k) => [k.id, k]));
-    return db.requests.countByKeySince(dayStart(now())).map(({ key_id: id, count }) => ({ name: names.get(id)?.name ?? `#${id}`, class: names.get(id)?.class ?? '', count }));
+    return db.requests.countByKeySince(dayStart(now())).map(({ key_id: id, count }) => ({ id, name: names.get(id)?.name ?? `#${id}`, class: names.get(id)?.class ?? '', count }));
+  }
+
+  // 總覽的統計：近 24 小時合計、各帳號成敗、每小時各帳號筆數（只用 COUNT，不讀提示與回應）
+  function overviewStats() {
+    const t = now(), HOUR = 3600e3;
+    const first = Math.floor(t / HOUR) - 23; // 最左邊那一根的小時編號；最右邊是目前這個小時
+    const hours = Array.from({ length: 24 }, (_, i) => (first + i) * HOUR);
+    const names = (config.accounts ?? []).map((a) => a.name);
+    const lab = labels(), col = colors();
+    const per = new Map(names.map((nm) => [nm, Array(24).fill(0)]));
+    const other = Array(24).fill(0);
+    const byAccount = new Map();
+    let ok = 0, fail = 0;
+    for (const r of db.requests.summarySince(t - 24 * HOUR)) {
+      const c = Number(r.count), i = Math.max(0, Number(r.h) - first);
+      if (r.ok === 1) ok += c; else fail += c;
+      const key = r.account ?? '';
+      const a = byAccount.get(key) ?? { ok: 0, fail: 0 };
+      if (r.ok === 1) a.ok += c; else a.fail += c;
+      byAccount.set(key, a);
+      if (i < 24) (per.get(key) ?? other)[i] += c;
+    }
+    const series = names.map((nm) => ({ label: lab.get(nm) || nm, cls: col.get(nm), values: per.get(nm) }));
+    if (other.some((v) => v)) series.push({ label: '沒分到帳號', cls: 'sx', values: other });
+    return { total: ok + fail, ok, fail, byAccount, hours, series, keysOn: db.keys.list().filter((k) => k.enabled).length };
   }
 
   async function authed(req, res, p, s) {
-    const wrap = (title, page, body) => html(res, 200, layout({ base, title, page, csrf: s.csrf, body }));
-    const bad = (msg = '參數錯誤') => html(res, 400, layout({ base, title: '錯誤', page: null, csrf: s.csrf, body: `<p class="warn">${esc(msg)}</p>` }));
-    const keysView = (created) => wrap('金鑰', '/keys', V.keysPage({ base, csrf: s.csrf, keys: db.keys.list(), tz, created }));
+    const wrap = (title, page, sub, body) => html(res, 200, layout({ base, title, page, sub, csrf: s.csrf, body }));
+    const bad = (msg = '參數錯誤') => html(res, 400, layout({ base, title: '錯誤', page: null, csrf: s.csrf, body: V.errorPage({ message: msg }) }));
+    const notFound = () => html(res, 404, layout({ base, title: '找不到', page: null, csrf: s.csrf, body: V.errorPage({ message: '找不到這一頁' }) }));
+    const keysView = (created) => wrap('金鑰', '/keys', '呼叫 API 用的金鑰。明文只在建立時顯示一次，之後只看得到開頭。', V.keysPage({ base, csrf: s.csrf, keys: db.keys.list(), tz, created }));
 
     if (req.method === 'GET') {
-      if (p === '/admin') return wrap('總覽', '', V.overviewPage({ status: pool.status(), leases: db.leases.open(), today: todayUsage(), tz, now: now() }));
+      if (p === '/admin') return wrap('總覽', '', '各帳號剩多少額度、誰借出去了、近 24 小時的請求量。', V.overviewPage({ status: pool.status(), labels: labels(), colors: colors(), leases: db.leases.open(), today: todayUsage(), stats: overviewStats(), thresholds: thresholds(), keys: keyMap(), tz, now: now() }));
       if (p === '/admin/keys') return keysView();
-      if (p === '/admin/accounts') return wrap('帳號與門檻', '/accounts', V.accountsPage({ base, csrf: s.csrf, status: pool.status(), thresholds: thresholds() }));
-      if (p === '/admin/requests') return wrap('請求紀錄', '/requests', V.requestsPage({ rows: db.requests.list(200), keyNames: keyNames(), tz }));
-      if (p === '/admin/leases') return wrap('借出紀錄', '/leases', V.leasesPage({ rows: db.leases.list(200), keyNames: keyNames(), tz }));
-      return html(res, 404, layout({ base, title: '找不到', csrf: s.csrf, body: '' }));
+      if (p === '/admin/accounts') return wrap('帳號與門檻', '/accounts', '停用或啟用帳號，調整挑帳號時的額度門檻。', V.accountsPage({ base, csrf: s.csrf, status: pool.status(), labels: labels(), colors: colors(), thresholds: thresholds() }));
+      if (p === '/admin/requests') return wrap('請求紀錄', '/requests', '代跑、借出與回報的紀錄，含完整提示與回應，請當成私人資料。', V.requestsPage({ rows: db.requests.list(200), keys: keyMap(), labels: labels(), tz }));
+      if (p === '/admin/leases') return wrap('借出紀錄', '/leases', '帳號借給呼叫端的紀錄與歸還結果。', V.leasesPage({ rows: db.leases.list(200), keys: keyMap(), labels: labels(), tz }));
+      return notFound();
     }
     if (req.method !== 'POST') { res.writeHead(405, headers()); return res.end(); }
 
@@ -179,11 +207,18 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
     if (p === '/admin/logout') return redirect(res, '/admin/login', { 'set-cookie': `mg_session=; ${cookieAttrs}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT` });
     if (p === '/admin/keys') {
       const id = Number(f.id);
+      const name = (f.name ?? '').trim(), note = (f.note ?? '').trim();
+      const nameOk = name.length >= 1 && name.length <= 60, noteOk = note.length <= 200;
       if (f.action === 'create') {
-        const name = (f.name ?? '').trim();
-        if (!name || name.length > 60 || !['priority', 'normal'].includes(f.class)) return bad();
-        const { key } = db.keys.create(name, f.class);
+        if (!nameOk || !noteOk || !['priority', 'normal'].includes(f.class)) return bad('名稱要 1 到 60 字，備註最多 200 字');
+        const { key } = db.keys.create(name, f.class, note);
         return keysView({ name, key }); // 明文只在這次回應出現，不轉址
+      }
+      if (f.action === 'edit' && Number.isInteger(id)) {
+        if (!nameOk || !noteOk) return bad('名稱要 1 到 60 字，備註最多 200 字');
+        if (!db.keys.rename(id, name)) return bad('找不到這把金鑰');
+        db.keys.setNote(id, note);
+        return redirect(res, '/admin/keys');
       }
       if (['disable', 'enable', 'delete'].includes(f.action) && Number.isInteger(id)) {
         if (f.action === 'delete') db.keys.delete(id); else db.keys.setEnabled(id, f.action === 'enable');
@@ -205,7 +240,7 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
       }
       return bad();
     }
-    return html(res, 404, layout({ base, title: '找不到', csrf: s.csrf, body: '' }));
+    return notFound();
   }
 
   // 處理 /admin 底下的請求；回傳 Promise

@@ -7,7 +7,8 @@ import * as V from './views/pages.mjs';
 
 const scrypt = promisify(crypto.scrypt);
 const SCRYPT = { N: 16384, r: 8, p: 1 };
-const SESSION_MS = 12 * 3600e3;
+const SESSION_MS = 24 * 3600e3; // 沒勾「記住我」：1 天
+const REMEMBER_MS = 30 * 86400e3; // 勾了：30 天
 const FAIL_LIMIT = 10;
 const FAIL_WINDOW_MS = 10 * 60e3;
 const MAX_FORM = 64 * 1024;
@@ -42,7 +43,6 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
   const fails = new Map(); // IP → [{ t }]（含尚在比對中的暫記失敗）
   let globalFails = []; // 全站的暫記／失敗紀錄 [{ t }]
   let scrypting = 0;
-  const sessions = new Map(); // sid → 簽發時間；重啟後全部登出
   const isTrusted = makeTrustMatcher(config.trustedProxies ?? ['127.0.0.1', '::1']);
   const norm = (a) => String(a ?? '?').replace(/^::ffff:/, '');
 
@@ -54,12 +54,11 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
   const redirect = (res, to, extra = {}) => { res.writeHead(302, headers({ location: base + to, ...extra })); res.end(); };
   const cookieAttrs = `Path=${cookiePath}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
 
-  // cookie 內容：<時間>.<sid>.<簽章>
-  function newSession() {
-    const ts = String(now()), sid = crypto.randomBytes(12).toString('base64url');
-    const t = now();
-    for (const [k, v] of sessions) if (t - v >= SESSION_MS) sessions.delete(k);
-    sessions.set(sid, t);
+  // cookie 內容：<時間>.<sid>.<簽章>。session 存在資料庫（只存 sid 的雜湊與到期時間），重啟後仍有效
+  function newSession(ttl) {
+    const t = now(), ts = String(t), sid = crypto.randomBytes(12).toString('base64url');
+    db.sessions.purge(t);
+    db.sessions.create(sid, t + ttl);
     return `${ts}.${sid}.${hmac(secret, `${ts}.${sid}`)}`;
   }
   function readSession(req) {
@@ -69,8 +68,9 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
     if (!parts || parts.length !== 3) return null;
     const [ts, sid, sig] = parts;
     if (!safeEq(sig, hmac(secret, `${ts}.${sid}`))) return null;
-    const age = now() - Number(ts);
-    if (!(age >= 0 && age < SESSION_MS) || !sessions.has(sid)) { sessions.delete(sid); return null; }
+    const t = now(), age = t - Number(ts);
+    const exp = db.sessions.expiresAt(sid);
+    if (!(age >= 0 && age < REMEMBER_MS) || exp === null || exp <= t) { db.sessions.delete(sid); return null; }
     return { sid, csrf: hmac(secret, 'csrf.' + sid) };
   }
 
@@ -137,7 +137,8 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
     const l = (fails.get(ip) ?? []).filter((x) => x !== mark);
     if (l.length) fails.set(ip, l); else fails.delete(ip);
     globalFails = globalFails.filter((x) => x !== mark);
-    return redirect(res, '/admin', { 'set-cookie': `mg_session=${newSession()}; ${cookieAttrs}; Max-Age=${SESSION_MS / 1000}` });
+    const ttl = f.remember === 'on' ? REMEMBER_MS : SESSION_MS;
+    return redirect(res, '/admin', { 'set-cookie': `mg_session=${newSession(ttl)}; ${cookieAttrs}; Max-Age=${ttl / 1000}` });
   }
 
   const keyMap = () => new Map(db.keys.list().map((k) => [k.id, k]));
@@ -203,7 +204,7 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
     if (!f) return tooBig(req, res);
     if (!safeEq(f.csrf ?? '', s.csrf)) { res.writeHead(403, headers({ 'content-type': 'text/plain; charset=utf-8' })); return res.end('CSRF 驗證失敗'); }
 
-    if (p === '/admin/logout') sessions.delete(s.sid);
+    if (p === '/admin/logout') db.sessions.delete(s.sid);
     if (p === '/admin/logout') return redirect(res, '/admin/login', { 'set-cookie': `mg_session=; ${cookieAttrs}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT` });
     if (p === '/admin/keys') {
       const id = Number(f.id);

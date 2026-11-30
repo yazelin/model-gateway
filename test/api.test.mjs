@@ -20,7 +20,7 @@ const usageText = (five, week, fiveReset, weekReset) => [
 ].join('\n');
 
 // 暫存環境＋隨機埠的伺服器；回傳 call(path, {method, key, body}) 與清理函式
-async function boot({ names = ['a'], usage = {}, mode = {} } = {}) {
+async function boot({ names = ['a'], usage = {}, mode = {}, extra = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-test-'));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
@@ -32,7 +32,7 @@ async function boot({ names = ['a'], usage = {}, mode = {} } = {}) {
     fs.writeFileSync(path.join(root, name + '.lock'), '');
     return { name, provider: 'agy', home, lockFile: path.join(root, name + '.lock'), callerHomes: { caller: '/caller/' + name }, enabled: true, mcpOff: [], mcpStateFile: '/x/secret-state' };
   });
-  const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2 };
+  const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, ...extra };
   const db = openDb(dataDir);
   const pool = await createPool({ config, db, provider });
   const api = createApi({ config, db, pool, provider });
@@ -334,5 +334,17 @@ test('歸還要用借出時的金鑰：別的金鑰回 403 not_owner，借據照
     const own = await s.call(`/v1/lease/${l.json.leaseId}/return`, { method: 'POST', key: s.keys.normal, body: { ok: true } });
     assert.equal(own.status, 200);
     assert.equal(s.db.leases.open().length, 0);
+  } finally { await s.stop(); }
+});
+
+test('keepOneForChat：借了會沒有帳號能代跑時，lease 回 429 busy 帶 why keep_for_chat 與 retryAt', async () => {
+  const t0 = Date.now();
+  const s = await boot({ names: ['a', 'b'], usage: { a: usageText(2, 60, t0 + 3600e3, t0 + 86400e3) }, extra: { keepOneForChat: true } });
+  try {
+    const r = await s.call('/v1/lease', { method: 'POST', key: s.keys.normal, body: { task: '試玩', minutes: 10, waitSec: 0 } });
+    assert.equal(r.status, 429);
+    assert.equal(r.json.reason, 'busy');
+    assert.equal(r.json.why, 'keep_for_chat');
+    assert.equal(typeof r.json.retryAt, 'number');
   } finally { await s.stop(); }
 });

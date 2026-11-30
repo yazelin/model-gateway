@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { openDb } from '../src/db.mjs';
 import { createPool } from '../src/pool.mjs';
 import { createApi } from '../src/api.mjs';
@@ -16,13 +17,12 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const provider = { ...agy, bin: path.join(here, 'fake-agy.mjs') };
 const PASS = 'correct horse';
 
-async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usage = {}, labels = {} } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-test-'));
+async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usage = {}, labels = {}, root = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-test-')), clockStart = Date.now() } = {}) {
   const dataDir = path.join(root, 'data');
-  fs.mkdirSync(dataDir);
+  fs.mkdirSync(dataDir, { recursive: true });
   const accounts = names.map((name) => {
     const home = path.join(root, 'home-' + name);
-    fs.mkdirSync(home);
+    fs.mkdirSync(home, { recursive: true });
     if (usage[name]) fs.writeFileSync(path.join(home, 'fake-usage.txt'), usage[name]);
     fs.writeFileSync(path.join(root, name + '.lock'), '');
     return { name, label: labels[name] ?? null, provider: 'agy', home, lockFile: path.join(root, name + '.lock'), callerHomes: {}, enabled: true, mcpOff: [] };
@@ -31,7 +31,7 @@ async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usa
     accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, publicPrefix, ...(trustedProxies ? { trustedProxies } : {}),
     admin: { user: 'boss', passwordHash: await hashPassword(PASS), sessionSecret: 'test-secret-0123456789' },
   };
-  const clock = { t: Date.now() };
+  const clock = { t: clockStart };
   const db = openDb(dataDir);
   const pool = await createPool({ config, db, provider });
   const api = createApi({ config, db, pool, provider, now: () => clock.t });
@@ -47,13 +47,13 @@ async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usa
     const sc = r.headers.get('set-cookie');
     return { status: r.status, text, headers: r.headers, setCookie: sc, location: r.headers.get('location') };
   };
-  const login = async (password = PASS, ip) => {
-    const r = await req('/admin/login', { method: 'POST', ip, form: { user: 'boss', password } });
+  const login = async (password = PASS, ip, extra = {}) => {
+    const r = await req('/admin/login', { method: 'POST', ip, form: { user: 'boss', password, ...extra } });
     return { ...r, cookie: r.setCookie ? r.setCookie.split(';')[0] : null };
   };
   const csrfOf = (html) => /name="csrf" value="([^"]+)"/.exec(html)?.[1];
   const stop = async () => { api.close?.(); pool.close(); await new Promise((r) => api.server.close(r)); };
-  return { db, pool, req, login, csrfOf, stop, clock, config };
+  return { db, pool, req, login, csrfOf, stop, clock, config, root };
 }
 
 test('密碼雜湊格式與比對', async () => {
@@ -113,7 +113,7 @@ test('竄改或過期的 cookie 回登入頁', async () => {
   const s = await boot();
   const ok = await s.login();
   assert.equal((await s.req('/admin', { cookie: ok.cookie + 'x' })).status, 302);
-  s.clock.t += 13 * 3600e3; // 注意：過期看 admin 的時鐘（同一個 now）
+  s.clock.t += 25 * 3600e3; // 沒勾「記住我」是 1 天；過期看 admin 的時鐘（同一個 now）
   const r = await s.req('/admin', { cookie: ok.cookie });
   assert.equal(r.status, 302);
   assert.equal(r.location, '/admin/login');
@@ -486,5 +486,68 @@ test('找不到的頁面與錯誤頁用同一個版面，並帶 CSP', async () =
   assert.match(r.text, /找不到這一頁/);
   assert.match(r.text, /class="sidebar"/);
   assert.ok(r.headers.get('content-security-policy'));
+  await s.stop();
+});
+
+test('登入頁有「記住我 30 天」；勾了 Max-Age 30 天、沒勾 1 天，到期就失效', async () => {
+  const s = await boot();
+  const page = await s.req('/admin/login');
+  assert.match(page.text, /<label class="remember-row"><input type="checkbox" name="remember"> 記住我 30 天<\/label>/);
+  const day = await s.login();
+  assert.match(day.setCookie, /Max-Age=86400(;|$)/);
+  const month = await s.login(PASS, undefined, { remember: 'on' });
+  assert.match(month.setCookie, /Max-Age=2592000(;|$)/);
+  s.clock.t += 25 * 3600e3;
+  assert.equal((await s.req('/admin', { cookie: day.cookie })).status, 302, '沒勾的過 1 天失效');
+  assert.equal((await s.req('/admin', { cookie: month.cookie })).status, 200, '勾了的過 1 天仍有效');
+  s.clock.t += 29 * 86400e3;
+  const r = await s.req('/admin', { cookie: month.cookie });
+  assert.equal(r.status, 302, '勾了的過 30 天失效');
+  assert.equal(r.location, '/admin/login');
+  await s.stop();
+});
+
+test('session 存在資料庫：重開資料庫與伺服器後仍有效，登出後失效；庫裡只有 sid 的雜湊', async () => {
+  const t0 = Date.now();
+  const s = await boot({ clockStart: t0 });
+  const ok = await s.login(PASS, undefined, { remember: 'on' });
+  const sid = ok.cookie.split('=')[1].split('.')[1];
+  const rows = (() => { const d = new DatabaseSync(path.join(s.root, 'data', 'gateway.db')); try { return d.prepare('SELECT * FROM admin_sessions').all(); } finally { d.close(); } })();
+  assert.equal(rows.length, 1);
+  assert.ok(!JSON.stringify(rows).includes(sid), '資料庫裡不能有 sid 明文');
+  assert.equal(rows[0].sid_hash, crypto.createHash('sha256').update(sid).digest('hex'));
+  assert.equal(rows[0].expires_at, t0 + 30 * 86400e3);
+  await s.stop();
+  s.db.close();
+  // 模擬重啟：同一個資料夾重新開資料庫、重新建伺服器
+  const again = await boot({ root: s.root, clockStart: t0 + 3600e3 });
+  const page = await again.req('/admin', { cookie: ok.cookie });
+  assert.equal(page.status, 200, '重啟後仍是登入狀態');
+  const out = await again.req('/admin/logout', { method: 'POST', cookie: ok.cookie, form: { csrf: again.csrfOf(page.text) } });
+  assert.equal(out.status, 302);
+  assert.equal(again.db.sessions.expiresAt(sid), null, '登出刪掉那一筆');
+  assert.equal((await again.req('/admin', { cookie: ok.cookie })).status, 302, '登出後失效');
+  await again.stop();
+});
+
+test('簽章不對、資料庫沒有這筆、或已過期的 session 都無效；過期的會被清掉', async () => {
+  const s = await boot();
+  const ok = await s.login();
+  const [ts, sid, sig] = ok.cookie.split('=')[1].split('.');
+  assert.equal((await s.req('/admin', { cookie: `mg_session=${ts}.${sid}.${sig.slice(0, -2)}xx` })).status, 302, '簽章錯');
+  // 簽章對、但資料庫裡沒有這個 sid（偽造不了，這裡直接刪掉那筆來模擬）
+  s.db.sessions.delete(sid);
+  assert.equal((await s.req('/admin', { cookie: ok.cookie })).status, 302, '資料庫沒有這筆');
+  const b = await s.login();
+  const sidB = b.cookie.split('=')[1].split('.')[1];
+  s.clock.t += 24 * 3600e3;
+  assert.equal((await s.req('/admin', { cookie: b.cookie })).status, 302, '剛好到期');
+  assert.equal(s.db.sessions.expiresAt(sidB), null, '過期那筆被刪掉');
+  // purge 清掉其他已過期的
+  s.db.sessions.create('old', s.clock.t - 1);
+  s.db.sessions.create('fresh', s.clock.t + 3600e3);
+  assert.equal(s.db.sessions.purge(s.clock.t), 1);
+  assert.equal(s.db.sessions.expiresAt('old'), null);
+  assert.ok(s.db.sessions.expiresAt('fresh'));
   await s.stop();
 });

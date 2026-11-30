@@ -7,8 +7,11 @@ export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json')
     for (const f of ['name', 'home', 'lockFile']) {
       if (!a[f]) throw new Error(`帳號缺少欄位 ${f}：${JSON.stringify(a.name ?? a)}`);
     }
+    if (a.label !== undefined && (typeof a.label !== 'string' || a.label.trim().length > 60)) throw new Error(`帳號 label 必須是 60 字以內的字串：${JSON.stringify(a.name)}`);
     return {
       name: a.name,
+      // 管理頁顯示用的名稱；API 仍以 name 識別帳號
+      label: a.label?.trim() || null,
       provider: a.provider || 'agy',
       home: a.home,
       lockFile: a.lockFile,

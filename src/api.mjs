@@ -50,7 +50,7 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
   }
 
   // 閘道自己決定的結果：一律 429
-  const gatewayReason = (r) => ({ ok: false, reason: r.reason, ...(r.retryAt !== undefined && r.retryAt !== null ? { retryAt: r.retryAt } : {}) });
+  const gatewayReason = (r) => ({ ok: false, reason: r.reason, ...(r.why ? { why: r.why } : {}), ...(r.retryAt !== undefined && r.retryAt !== null ? { retryAt: r.retryAt } : {}) });
   const isGatewayReason = (x) => x === 'reserve' || x === 'unavailable' || x === 'busy';
 
   function log(row) {

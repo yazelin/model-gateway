@@ -31,6 +31,8 @@ export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json')
     dataDir: raw.dataDir ?? './data',
     // withAccount 等一把鎖最多幾秒，等不到就換下一個帳號
     lockWaitSec: raw.lockWaitSec ?? 60,
+    // 借出帳號前先確認還留得下一個別的帳號能代跑文字呼叫（只有明確設 true 才開）
+    keepOneForChat: raw.keepOneForChat === true,
     // 掛在反向代理子路徑（例如 /gateway）時填，所有連結、表單、轉址與 cookie 路徑都會帶這個前綴
     publicPrefix,
     // 這些對端位址送來的 X-Real-IP 才會被採用（反向代理）

@@ -361,8 +361,19 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     await Promise.all(done);
   }
 
-  // 給管理頁與 /v1/accounts 的狀態（不含路徑與登入資訊）
-  function status() {
+  // 給管理頁與 /v1/accounts 的狀態（不含路徑與登入資訊）。
+  // 快取過期、且帳號啟用又閒著的，先順手查一次額度（同 usage：不等鎖、同帳號只查一次）；
+  // 每個帳號最多等 USAGE_TIMEOUT_MS，查不到或等太久就用原本的快取。
+  async function status() {
+    const t = now();
+    await Promise.all(config.accounts.map((a) => {
+      const c = cache.get(a.name);
+      if (c && t - c.at < USAGE_TTL_MS) return null;
+      if (!enabledOf(a) || isBusy(a.name) || restoring.has(a.name) || closed) return null;
+      let timer;
+      const cap = new Promise((r) => { timer = setTimeout(r, USAGE_TIMEOUT_MS); timer.unref?.(); });
+      return Promise.race([usage(a.name).catch(() => {}), cap]).finally(() => clearTimeout(timer));
+    }));
     const leased = new Map([...leases.values()].map((l) => [l.account, l]));
     return config.accounts.map((a) => {
       const c = cache.get(a.name);

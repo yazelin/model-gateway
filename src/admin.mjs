@@ -191,9 +191,9 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
     const keysView = (created) => wrap('金鑰', '/keys', '呼叫 API 用的金鑰。明文只在建立時顯示一次，之後只看得到開頭。', V.keysPage({ base, csrf: s.csrf, keys: db.keys.list(), tz, created }));
 
     if (req.method === 'GET') {
-      if (p === '/admin') return wrap('總覽', '', '各帳號剩多少額度、誰借出去了、近 24 小時的請求量。', V.overviewPage({ status: pool.status(), labels: labels(), colors: colors(), leases: db.leases.open(), today: todayUsage(), stats: overviewStats(), thresholds: thresholds(), keys: keyMap(), tz, now: now() }));
+      if (p === '/admin') return wrap('總覽', '', '各帳號剩多少額度、誰借出去了、近 24 小時的請求量。', V.overviewPage({ status: await pool.status(), labels: labels(), colors: colors(), leases: db.leases.open(), today: todayUsage(), stats: overviewStats(), thresholds: thresholds(), keys: keyMap(), tz, now: now() }));
       if (p === '/admin/keys') return keysView();
-      if (p === '/admin/accounts') return wrap('帳號與門檻', '/accounts', '停用或啟用帳號，調整挑帳號時的額度門檻。', V.accountsPage({ base, csrf: s.csrf, status: pool.status(), labels: labels(), colors: colors(), thresholds: thresholds() }));
+      if (p === '/admin/accounts') return wrap('帳號與門檻', '/accounts', '停用或啟用帳號，調整挑帳號時的額度門檻。', V.accountsPage({ base, csrf: s.csrf, status: await pool.status(), labels: labels(), colors: colors(), thresholds: thresholds() }));
       if (p === '/admin/requests') return wrap('請求紀錄', '/requests', '代跑、借出與回報的紀錄，含完整提示與回應，請當成私人資料。', V.requestsPage({ rows: db.requests.list(200), keys: keyMap(), labels: labels(), tz }));
       if (p === '/admin/leases') return wrap('借出紀錄', '/leases', '帳號借給呼叫端的紀錄與歸還結果。', V.leasesPage({ rows: db.leases.list(200), keys: keyMap(), labels: labels(), tz }));
       return notFound();

@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS leases (
 );
 CREATE TABLE IF NOT EXISTS cooldowns (account TEXT PRIMARY KEY, until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS admin_sessions (sid_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 `;
 
 // 開啟（必要時建立）資料庫。opts.now 可注入時鐘供測試。
@@ -199,5 +200,24 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     },
   };
 
-  return { keys, accounts, requests, leases, cooldowns, settings, close: () => db.close() };
+  // 管理頁的登入 session：只存 sid 的 SHA-256 與到期時間，不存明文；重啟後仍有效
+  const sessions = {
+    create(sid, expiresAt) {
+      db.prepare('INSERT INTO admin_sessions (sid_hash, created_at, expires_at) VALUES (?,?,?)').run(hash(sid), now(), expiresAt);
+    },
+    // 回傳到期時間；沒有這筆回 null
+    expiresAt(sid) {
+      const r = db.prepare('SELECT expires_at FROM admin_sessions WHERE sid_hash = ?').get(hash(sid));
+      return r ? r.expires_at : null;
+    },
+    delete(sid) {
+      db.prepare('DELETE FROM admin_sessions WHERE sid_hash = ?').run(hash(sid));
+    },
+    // 刪掉已過期的；t 預設為現在
+    purge(t = now()) {
+      return Number(db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(t).changes);
+    },
+  };
+
+  return { keys, accounts, requests, leases, cooldowns, settings, sessions, close: () => db.close() };
 }

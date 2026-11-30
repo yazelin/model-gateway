@@ -342,3 +342,18 @@ test('殘留狀態檔復原失敗：不呼叫模型、檔案保留', async () =>
     assert.ok(fs.existsSync(f.sf));
   });
 });
+
+test('chat：response 是好幾份 JSON 黏在一起時取最後一份完整的', async () => {
+  await withEnv({ FAKE_AGY_RESPONSE: '{"a":null,"k":1}\n{"a":{"t":"x"},"k":2,"s":"含 } 與 { 的字串"}' }, async () => {
+    const r = await chat({ bin, home: tmp(), model: 'm', prompt: 'x', schema: '{}', timeoutSec: 10 });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.json, { a: { t: 'x' }, k: 2, s: '含 } 與 { 的字串' });
+  });
+});
+
+test('chat：黏在一起但最後一份不完整時，取前面那份完整的', async () => {
+  await withEnv({ FAKE_AGY_RESPONSE: '{"k":1} {"k":' }, async () => {
+    const r = await chat({ bin, home: tmp(), model: 'm', prompt: 'x', schema: '{}', timeoutSec: 10 });
+    assert.deepEqual(r.json, { k: 1 });
+  });
+});

@@ -732,7 +732,15 @@ test('收回後才到的歸還：別的金鑰回 not_owner，借出的金鑰回 
   } finally { pool.close(); }
 });
 
-test('status：快取過期且帳號閒置時順手更新額度', async () => {
+// 假的排程器：記下 setInterval 的函式與間隔，測試自己呼叫；clearInterval 記下被清掉的
+const fakeScheduler = () => {
+  const s = { fns: [], cleared: [] };
+  s.setInterval = (fn, ms) => { const h = { fn, ms, unref() { h.unrefed = true; } }; s.fns.push(h); return h; };
+  s.clearInterval = (h) => { s.cleared.push(h); };
+  return s;
+};
+
+test('status：快取過期也立刻回快取，不等查額度', async () => {
   let t = Date.now();
   const now = () => t;
   const s = setup({ now });
@@ -742,14 +750,50 @@ test('status：快取過期且帳號閒置時順手更新額度', async () => {
   try {
     assert.equal((await pool.usage('a')).five, 80);
     fs.writeFileSync(path.join(homeA, 'fake-usage.txt'), usageText(30, 60, t + 3600e3, t + 86400e3));
-    t += 60e3;
-    const fresh = (await pool.status()).find((x) => x.name === 'a');
-    assert.equal(fresh.usage.five, 80, '2 分鐘內不重查');
-    t += 3 * 3600e3; // 好幾個小時沒人挑這個帳號
+    t += 3 * 3600e3;
+    const t0 = Date.now();
     const st = (await pool.status()).find((x) => x.name === 'a');
-    assert.equal(st.usage.five, 30, '過期就重查');
-    assert.equal(st.usageAt, t);
+    assert.ok(Date.now() - t0 < 100, `${Date.now() - t0} ms`);
+    assert.equal(st.usage.five, 80, '回的是快取');
   } finally { pool.close(); }
+});
+
+test('背景更新：每 2 分鐘一次（unref），過期的閒置帳號重查；借出中的不查；close 清掉計時器', async () => {
+  let t = Date.now();
+  const now = () => t;
+  const s = setup({ now });
+  const [A, B] = s.accounts;
+  fs.writeFileSync(path.join(A.home, 'fake-usage.txt'), usageText(80, 60, t + 3600e3, t + 86400e3));
+  fs.writeFileSync(path.join(B.home, 'fake-usage.txt'), usageText(70, 60, t + 3600e3, t + 86400e3));
+  const sch = fakeScheduler();
+  const pool = await createPool({ config: s.config, db: s.db, provider, now, autoRefresh: true, scheduler: sch });
+  try {
+    await pool.ready;
+    const timer = sch.fns.find((h) => h.ms === 2 * 60 * 1000);
+    assert.ok(timer, '有 2 分鐘的計時器');
+    assert.equal(timer.unrefed, true);
+    await pool.refreshing; // 啟動時先在背景跑一次
+    assert.equal((await pool.status()).find((x) => x.name === 'a').usage.five, 80, '啟動就查過');
+    const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10 });
+    assert.equal(l.account, 'a');
+    fs.writeFileSync(path.join(A.home, 'fake-usage.txt'), usageText(10, 60, t + 3600e3, t + 86400e3));
+    fs.writeFileSync(path.join(B.home, 'fake-usage.txt'), usageText(40, 60, t + 3600e3, t + 86400e3));
+    t += 60e3;
+    await timer.fn();
+    assert.equal((await pool.status()).find((x) => x.name === 'b').usage.five, 70, '還沒過期不查');
+    t += 2 * 60e3;
+    await timer.fn();
+    const st = await pool.status();
+    assert.equal(st.find((x) => x.name === 'b').usage.five, 40, '過期的閒置帳號重查');
+    assert.equal(st.find((x) => x.name === 'a').usage.five, 80, '借出中的不查');
+    pool.returnLease(l.leaseId, { ok: true });
+  } finally { pool.close(); }
+  assert.ok(sch.cleared.includes(sch.fns.find((h) => h.ms === 2 * 60 * 1000)), 'close 清掉計時器');
+});
+
+test('server 啟動時開背景更新', () => {
+  const src = fs.readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
+  assert.match(src, /createPool\(\{[^}]*autoRefresh: true/);
 });
 
 test('status：帳號借出或鎖被別人拿著時不等、回舊快取', async () => {

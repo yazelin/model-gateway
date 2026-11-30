@@ -3,6 +3,7 @@
   "accounts": [
     {
       "name": "a",
+      "label": "主要帳號",
       "provider": "agy",
       "home": "/data/homes/a",
       "lockFile": "/data/locks/a.lock",
@@ -12,6 +13,7 @@
     },
     {
       "name": "b",
+      "label": "備用帳號",
       "provider": "agy",
       "home": "/data/homes/b",
       "lockFile": "/data/locks/b.lock",

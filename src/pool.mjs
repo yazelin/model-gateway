@@ -10,6 +10,7 @@ const USAGE_TIMEOUT_MS = 20 * 1000; // 查一次 /usage 最多 20 秒
 const LEASE_GRACE_MS = 5 * 60 * 1000; // 借出超過 minutes＋5 分鐘就收回
 const QUOTA_FALLBACK_MS = 3600 * 1000; // 撞額度但查不到重置時間：冷卻 1 小時
 const SWEEP_EVERY_MS = 60 * 1000;
+const REFRESH_EVERY_MS = 2 * 60 * 1000; // 背景更新閒置帳號額度的間隔
 const RETRY_REASONS = new Set(['error', 'quota']); // 只有這兩種換帳號
 
 const fail = (code, name) => Object.assign(new Error(`${code}：帳號 ${name}`), { code, account: name });
@@ -70,7 +71,7 @@ function acquireLock(flockBin, lockFile, waitSec, pending) {
   return { promise, cancel: () => cancel() };
 }
 
-export async function createPool({ config, db, provider, now = Date.now, dataDir, autoSweep = true, flockBin }) {
+export async function createPool({ config, db, provider, now = Date.now, dataDir, autoSweep = true, autoRefresh = false, scheduler = { setInterval, clearInterval }, flockBin }) {
   const dir = dataDir ?? config.dataDir ?? './data';
   const flock = flockBin ?? config.flockBin ?? 'flock';
   for (const a of config.accounts) checkLockFile(flock, a);
@@ -89,6 +90,8 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
   const inflight = new Map(); // 帳號 → 進行中的額度查詢
   let closed = false;
   let timer = null;
+  let refreshTimer = null;
+  let refreshing = Promise.resolve();
 
   const ctxOf = (a) => ({
     ...a,
@@ -361,19 +364,19 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     await Promise.all(done);
   }
 
-  // 給管理頁與 /v1/accounts 的狀態（不含路徑與登入資訊）。
-  // 快取過期、且帳號啟用又閒著的，先順手查一次額度（同 usage：不等鎖、同帳號只查一次）；
-  // 每個帳號最多等 USAGE_TIMEOUT_MS，查不到或等太久就用原本的快取。
-  async function status() {
+  // 背景更新：啟用、閒著、快取過期的帳號重查額度（同 usage：拿不到鎖就跳過、同帳號只查一次）
+  async function refreshIdle() {
     const t = now();
     await Promise.all(config.accounts.map((a) => {
       const c = cache.get(a.name);
       if (c && t - c.at < USAGE_TTL_MS) return null;
       if (!enabledOf(a) || isBusy(a.name) || restoring.has(a.name) || closed) return null;
-      let timer;
-      const cap = new Promise((r) => { timer = setTimeout(r, USAGE_TIMEOUT_MS); timer.unref?.(); });
-      return Promise.race([usage(a.name).catch(() => {}), cap]).finally(() => clearTimeout(timer));
+      return usage(a.name).catch(() => {});
     }));
+  }
+
+  // 給管理頁與 /v1/accounts 的狀態（不含路徑與登入資訊）；只讀快取、不等查額度（額度由背景更新）
+  function status() {
     const leased = new Map([...leases.values()].map((l) => [l.account, l]));
     return config.accounts.map((a) => {
       const c = cache.get(a.name);
@@ -394,6 +397,7 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
   function close() {
     closed = true;
     if (timer) clearInterval(timer);
+    if (refreshTimer) scheduler.clearInterval(refreshTimer);
     for (const p of pending) { try { p.kill('SIGKILL'); } catch { /* 已結束 */ } }
     leases.clear(); // 借據留在資料庫裡沒歸還，下次啟動沒過期就重新拿鎖、過期標 restart（先清，避免放鎖時被當成遺失）
     for (const h of [...holders]) h.release();
@@ -453,5 +457,12 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     timer.unref?.();
   }
 
-  return { ready, usage, withAccount, lease, returnLease, sweep, status, close };
+  const tickRefresh = () => { refreshing = refreshIdle().catch(() => {}); return refreshing; };
+  if (autoRefresh) {
+    refreshTimer = scheduler.setInterval(tickRefresh, REFRESH_EVERY_MS);
+    refreshTimer.unref?.();
+    refreshing = ready.then(tickRefresh); // 啟動時在背景先跑一次（等還原完）
+  }
+
+  return { ready, get refreshing() { return refreshing; }, usage, withAccount, lease, returnLease, sweep, status, close };
 }

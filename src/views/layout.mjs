@@ -139,6 +139,8 @@ details.pop .pop-body span{font-size:12.5px;color:var(--ink-soft)}
 .login-brand-sub{font-size:13px;color:var(--muted);display:block}
 .login form{display:grid;gap:14px}
 .login button{width:100%;margin-top:6px}
+.login label.remember-row{display:flex;flex-direction:row;align-items:center;gap:8px;font-size:13.5px;color:var(--ink-soft);font-weight:500;cursor:pointer}
+.login label.remember-row input{width:auto;accent-color:var(--accent-1)}
 @media (max-width:900px){.content{padding:28px 24px 56px}}
 @media (max-width:760px){
 .topbar{padding:12px 16px}

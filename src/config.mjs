@@ -8,11 +8,21 @@ export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json')
       if (!a[f]) throw new Error(`帳號缺少欄位 ${f}：${JSON.stringify(a.name ?? a)}`);
     }
     if (a.label !== undefined && (typeof a.label !== 'string' || a.label.trim().length > 60)) throw new Error(`帳號 label 必須是 60 字以內的字串：${JSON.stringify(a.name)}`);
+    const provider = a.provider || 'agy';
+    if (!['agy', 'claude'].includes(provider)) throw new Error(`帳號 ${a.name} 的 provider 只能是 agy 或 claude：${JSON.stringify(a.provider)}`);
+    let models = null;
+    if (a.models !== undefined && a.models !== null) {
+      if (!Array.isArray(a.models) || a.models.some((x) => typeof x !== 'string' || !x.trim())) throw new Error(`帳號 ${a.name} 的 models 必須是非空字串陣列`);
+      models = a.models;
+    }
+    if (provider === 'claude' && (!models || models.length === 0)) throw new Error(`帳號 ${a.name} 的 provider 是 claude，要設定 models`);
     return {
       name: a.name,
       // 管理頁顯示用的名稱；API 仍以 name 識別帳號
       label: a.label?.trim() || null,
-      provider: a.provider || 'agy',
+      provider,
+      // 允許的模型名稱（結尾 * 為前綴）；null 表示不限
+      models,
       home: a.home,
       lockFile: a.lockFile,
       callerHomes: a.callerHomes || {},
@@ -27,6 +37,9 @@ export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json')
     port: raw.port ?? 8790,
     accounts,
     thresholds: { min5h: 15, reserveWeek: 20, ...(raw.thresholds || {}) },
+    claudeBin: raw.claudeBin ?? 'claude',
+    // 額外封鎖的模型，只會和內建封鎖清單合併
+    blockedModels: Array.isArray(raw.blockedModels) ? raw.blockedModels : [],
     retentionDays: raw.retentionDays ?? 7,
     dataDir: raw.dataDir ?? './data',
     // withAccount 等一把鎖最多幾秒，等不到就換下一個帳號

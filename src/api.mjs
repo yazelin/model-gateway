@@ -76,7 +76,9 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
       log({ ...base, account: r.account, ok: 1, response: r.text });
       return send(res, 200, { ok: true, text: r.text, ...(r.json !== undefined ? { json: r.json } : {}), account: r.account, ms });
     }
-    log({ ...base, account: r.account, ok: 0, reason: r.reason, response: r.privateText ?? r.privateDetail ?? r.detail ?? null });
+    // all_failed：把每個帳號失敗的原因（含私有細節）寫進私有紀錄，排查用；回給呼叫端的仍只有 reason
+    const failDetail = r.reason === 'all_failed' && Array.isArray(r.attempts) ? JSON.stringify(r.attempts) : null;
+    log({ ...base, account: r.account, ok: 0, reason: r.reason, response: r.privateText ?? r.privateDetail ?? failDetail ?? r.detail ?? null });
     if (r.reason === 'bad_output') return send(res, 200, { ok: false, reason: 'bad_output' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     if (r.reason === 'all_failed') return send(res, 502, { ok: false, reason: 'all_failed' });

@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pickOrder, exclusions } from './picker.mjs';
+import { allows } from './models.mjs';
 
 const USAGE_TTL_MS = 2 * 60 * 1000; // 額度快取 2 分鐘
 const USAGE_TIMEOUT_MS = 20 * 1000; // 查一次 /usage 最多 20 秒
@@ -71,13 +72,19 @@ function acquireLock(flockBin, lockFile, waitSec, pending) {
   return { promise, cancel: () => cancel() };
 }
 
-export async function createPool({ config, db, provider, now = Date.now, dataDir, autoSweep = true, autoRefresh = false, scheduler = { setInterval, clearInterval }, flockBin }) {
+// providers：{ agy, claude }，每個帶自己的 bin；只給 provider 時當成 { agy: provider }。
+// 每個帳號的 provider（沒寫就是 agy）必須有對應的供應商，否則拒絕啟動。
+export async function createPool({ config, db, providers, provider, now = Date.now, dataDir, autoSweep = true, autoRefresh = false, scheduler = { setInterval, clearInterval }, flockBin }) {
   const dir = dataDir ?? config.dataDir ?? './data';
   const flock = flockBin ?? config.flockBin ?? 'flock';
+  const provs = providers ?? { agy: provider };
+  const provOf = (a) => a.provider ?? 'agy';
+  for (const a of config.accounts) if (!provs[provOf(a)]) throw fail('provider_missing', a.name);
   for (const a of config.accounts) checkLockFile(flock, a);
   fs.mkdirSync(dir, { recursive: true });
   const defaultWaitSec = config.lockWaitSec ?? 60;
-  const bin = provider.bin ?? 'agy';
+  const binOf = (p) => provs[p].bin ?? p;
+  const isAgy = (a) => provOf(a) === 'agy';
   const byName = new Map(config.accounts.map((a) => [a.name, a]));
   const pending = new Set(); // 還在等鎖的 flock 子程序
   const holders = new Set(); // 所有拿著的鎖
@@ -95,6 +102,7 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
 
   const ctxOf = (a) => ({
     ...a,
+    provider: provOf(a),
     mcpOff: a.mcpOff ?? [],
     mcpStateFile: path.join(dir, `mcp-${a.name}.json`),
   });
@@ -137,8 +145,8 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
   const readUsageLocked = async (a) => {
     let value;
     try {
-      const r = await provider.runAgy({ bin, home: a.home, args: ['-p', '/usage'], timeoutMs: USAGE_TIMEOUT_MS });
-      value = r.code === 0 ? provider.parseUsage(r.stdout) : undefined;
+      const p = provOf(a);
+      value = await provs[p].fetchUsage({ bin: binOf(p), home: a.home, timeoutMs: USAGE_TIMEOUT_MS });
     } catch { value = undefined; }
     cache.set(a.name, { value, at: now() });
     coolFromUsage(a.name, value);
@@ -168,17 +176,27 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     try { return await job; } finally { inflight.delete(name); }
   }
 
-  async function order(keyClass) {
-    const accounts = config.accounts.map((a) => ({ name: a.name, enabled: enabledOf(a) }));
-    const names = accounts.filter((a) => a.enabled).map((a) => a.name);
-    const us = await Promise.all(names.map((n) => usage(n)));
+  // 這些帳號的額度與冷卻。query:false 只讀快取、不跑 /usage（給 keepOneForChat 看候選以外的帳號：
+  // 判斷備用時不為不允許該模型的帳號跑任何指令）。
+  async function snapshot(names, { query = true } = {}) {
+    const us = query ? await Promise.all(names.map((n) => usage(n))) : names.map((n) => fromCache(n));
     const usageMap = {}, cooldowns = {};
     names.forEach((n, i) => { if (us[i]) usageMap[n] = us[i]; });
     for (const n of names) { const u = db.cooldowns.get(n); if (u != null) cooldowns[n] = u; }
+    return { names, usage: usageMap, cooldowns };
+  }
+
+  // 候選＝同一個 provider、且（沒給 model 或帳號允許這個 model）。設定上一個候選都沒有回 bad_model，
+  // 這一步在看啟用、冷卻、額度之前；不符合的帳號連額度都不查。fallback 照傳給 pickOrder。
+  async function order(keyClass, { provider: prov = 'agy', model, fallback = true } = {}) {
+    const cands = config.accounts.filter((a) => provOf(a) === prov && (model === undefined || model === null || allows(a, model)));
+    if (!cands.length) return { order: [], reason: 'bad_model' };
+    const accounts = cands.map((a) => ({ name: a.name, enabled: enabledOf(a) }));
+    const names = accounts.filter((a) => a.enabled).map((a) => a.name);
+    const seen = await snapshot(names);
     const busy = new Set(names.filter(isBusy));
-    const o = pickOrder({ accounts, usage: usageMap, cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz });
-    const seen = { names, usage: usageMap, cooldowns };
-    return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)), seen };
+    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback });
+    return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)) };
   }
 
   // keepOneForChat：每個啟用帳號何時能代跑文字呼叫。0＝現在就能；null＝不能且不知道何時恢復。
@@ -266,9 +284,10 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
   const passReason = (o) => ({ ok: false, reason: o.reason, ...(o.retryAt !== undefined ? { retryAt: o.retryAt } : {}) });
 
   // signal（AbortSignal）：等鎖時取消就殺掉等鎖的 flock 回 aborted；已在跑時交給 run（ctx.signal）。
-  async function withAccount({ keyClass = 'normal', task, run, waitSec = defaultWaitSec, signal }) {
+  // provider（預設 agy）與 model 決定候選帳號，見 order()。
+  async function withAccount({ keyClass = 'normal', task, run, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model }) {
     void task;
-    const o = await order(keyClass);
+    const o = await order(keyClass, { provider: prov, model });
     if (o.reason) return passReason(o);
     const attempts = [];
     const tried = new Set();
@@ -328,15 +347,20 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
   }
 
   // 借帳號：拿鎖並一直握著，直到歸還、收回、鎖遺失或關閉。拿不到任何一把回 reason:'busy'。
-  async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal } = {}) {
-    const o = await order(keyClass);
+  // provider 沒給就是 agy（現有的借用者不變）；strict:true 時 priority 全被排除也不硬借（回 unavailable）。
+  async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, strict = false } = {}) {
+    const o = await order(keyClass, { provider: prov, model, fallback: !strict });
     if (o.reason) return passReason(o);
-    // 還有 MCP 狀態檔（上次關掉的 MCP 還沒開回來）的帳號不借：借用者拿到的會是少了 MCP 的帳號；等 chat 開頭還原完再借
-    let names = o.order.filter((n) => !fs.existsSync(ctxOf(byName.get(n)).mcpStateFile));
-    // keepOneForChat：只借「借出後還留得下一個別的帳號能代跑」的帳號
+    // agy 帳號還有 MCP 狀態檔（上次關掉的 MCP 還沒開回來）就不借：借用者拿到的會是少了 MCP 的帳號；等 chat 開頭還原完再借
+    let names = o.order.filter((n) => { const a = byName.get(n); return !isAgy(a) || !fs.existsSync(ctxOf(a).mcpStateFile); });
+    // keepOneForChat：只借「借出後同一個 provider 還留得下一個別的帳號能代跑」的帳號（不管 model）。
+    // 候選帳號的額度 order() 剛查過，這裡只讀快取。
+    let chatSeen = null;
+    const sameProv = () => config.accounts.filter((a) => provOf(a) === prov && enabledOf(a)).map((a) => a.name);
     if (config.keepOneForChat && names.length) {
+      chatSeen = await snapshot(sameProv(), { query: false });
       // 已借出的帳號本來就借不到，不算候選（不然會等鎖等到 busy，失去 why）
-      const ready = chatReadyAt(o.seen);
+      const ready = chatReadyAt(chatSeen);
       const leased = leasedNames();
       names = names.filter((n) => !leased.has(n) && spareFor(ready, n));
       if (!names.length) return keepForChat(ready);
@@ -348,7 +372,7 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
     const { name, holder } = got;
     // 等鎖期間別人可能借走了另一個帳號：拿到鎖後再確認一次
     if (config.keepOneForChat) {
-      const ready = chatReadyAt(o.seen);
+      const ready = chatReadyAt(chatSeen);
       if (!spareFor(ready, name)) { await holder.release(); return keepForChat(ready); }
     }
     const a = byName.get(name);
@@ -421,6 +445,7 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
       const c = cache.get(a.name);
       return {
         name: a.name,
+        provider: provOf(a),
         enabled: enabledOf(a),
         usage: fromCache(a.name),
         usageAt: c?.at ?? null,
@@ -458,7 +483,8 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
 
   // 要接回借據、或有殘留 MCP 狀態檔的帳號，在背景持鎖處理（同一套流程）：處理完之前不交出去。
   // 有要接回的借據就把鎖留給借據、不動 MCP；沒有借據才還原 MCP 並放鎖。ready 給測試與啟動流程等。
-  const toRestore = config.accounts.filter((a) => recover.has(a.name) || fs.existsSync(ctxOf(a).mcpStateFile));
+  // MCP 狀態檔只有 agy 帳號才有意義：claude 帳號不還原 MCP
+  const toRestore = config.accounts.filter((a) => recover.has(a.name) || (isAgy(a) && fs.existsSync(ctxOf(a).mcpStateFile)));
   for (const a of toRestore) restoring.add(a.name);
   const ready = Promise.all(toRestore.map(async (a) => {
     const rl = recover.get(a.name);
@@ -476,8 +502,8 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
       let kept = false;
       try {
         // 有要接回的借據就不還原 MCP：借用者可能正在用這個帳號，改由歸還後下一次 chat 開頭還原（lease 會跳過有狀態檔的帳號）
-        if (!rl && fs.existsSync(ctxOf(a).mcpStateFile)) {
-          try { await provider.restoreMcp({ bin, home: a.home, mcpStateFile: ctxOf(a).mcpStateFile }); } catch { /* 留檔給下次 */ }
+        if (!rl && isAgy(a) && fs.existsSync(ctxOf(a).mcpStateFile)) {
+          try { await provs.agy.restoreMcp({ bin: binOf('agy'), home: a.home, mcpStateFile: ctxOf(a).mcpStateFile }); } catch { /* 留檔給下次 */ }
         }
         if (rl) {
           const r = recovering.get(rl.id);

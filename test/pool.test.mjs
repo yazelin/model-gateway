@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.mjs';
 import { createPool } from '../src/pool.mjs';
 import * as agy from '../src/providers/agy.mjs';
+import * as claude from '../src/providers/claude.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pool-test-'));
@@ -918,5 +919,320 @@ test('keepOneForChat：另一個帳號在冷卻：retryAt＝冷卻結束；停�
   const l = await pool.lease({ keyClass: 'priority', task: '試玩', minutes: 10, waitSec: 0 });
   assert.equal(l.why, 'keep_for_chat');
   assert.equal(l.retryAt, t0 + 3600e3);
+  pool.close();
+});
+
+// ── 每個帳號一個供應商：a 是 agy；c、d 是 claude（c 只允許 haiku、sonnet，d 多 opus） ──
+const claudeBin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-claude.mjs');
+const providers = { agy: provider, claude: { ...claude, bin: claudeBin } };
+const C_MODELS = ['haiku', 'sonnet', 'claude-haiku-*', 'claude-sonnet-*'];
+const D_MODELS = [...C_MODELS, 'opus', 'claude-opus-*'];
+// claude /usage 的輸出（CLI 印已用百分比）
+const claudeUsage = (fiveUsed, weekUsed) => `Current session: ${fiveUsed}% used\nCurrent week (all models): ${weekUsed}% used\n`;
+
+// 跟 setup 一樣，但 c、d 改成 claude 帳號（home 當 CLAUDE_CONFIG_DIR）
+function setupMixed(opts = {}) {
+  const s = setup({ names: ['a', 'c', 'd'], ...opts });
+  for (const acc of s.accounts) {
+    if (acc.name !== 'c' && acc.name !== 'd') continue;
+    acc.provider = 'claude';
+    acc.models = acc.name === 'c' ? C_MODELS : D_MODELS;
+    delete acc.mcpOff;
+  }
+  s.home = Object.fromEntries(s.accounts.map((x) => [x.name, x.home]));
+  s.agyLog = path.join(s.root, 'agy.log');
+  s.claudeLog = path.join(s.root, 'claude.log');
+  return s;
+}
+const readLog = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const logged = (s, fn) => withEnv({ FAKE_AGY_LOG: s.agyLog, FAKE_CLAUDE_LOG: s.claudeLog }, fn);
+// 依 ctx.provider 叫對應的假 CLI，記下帳號與 provider
+const mixedRunner = (calls, model) => (acc) => {
+  calls.push(`${acc.name}:${acc.provider}`);
+  if (acc.provider === 'claude') return claude.chat({ bin: claudeBin, home: acc.home, model, prompt: 'x', timeoutSec: 10, signal: acc.signal });
+  return agy.chat({ bin, home: acc.home, model, prompt: 'x', timeoutSec: 10, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile });
+};
+const usedC = (s) => readLog(s.claudeLog).filter((l) => l.configDir === s.home.c);
+
+test('分供應商：provider claude、model haiku 只叫假 claude；model gemini-x 只叫假 agy', async () => {
+  const s = setupMixed();
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    await logged(s, async () => {
+      const calls = [];
+      const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'haiku', run: mixedRunner(calls, 'haiku') });
+      assert.equal(r.ok, true);
+      assert.ok(['c', 'd'].includes(r.account));
+      assert.deepEqual(calls, [`${r.account}:claude`], 'ctx 帶 provider');
+      assert.equal(readLog(s.agyLog).length, 0, '沒叫假 agy');
+      assert.ok(readLog(s.claudeLog).some((l) => l.args.includes('haiku')));
+    });
+    fs.rmSync(s.claudeLog, { force: true });
+    await logged(s, async () => {
+      const calls = [];
+      const r = await pool.withAccount({ task: 't', model: 'gemini-x', run: mixedRunner(calls, 'gemini-x') });
+      assert.equal(r.ok, true);
+      assert.equal(r.account, 'a');
+      assert.deepEqual(calls, ['a:agy']);
+      assert.equal(readLog(s.claudeLog).length, 0, '沒叫假 claude（連 /usage 都沒有）');
+      assert.ok(readLog(s.agyLog).length > 0);
+    });
+  } finally { pool.close(); }
+});
+
+test('opus：d 冷卻中回 unavailable、d 借出中回 busy、d 停用回 unavailable，c 一次都沒被叫', async () => {
+  // 冷卻
+  {
+    const s = setupMixed();
+    s.db.cooldowns.set('d', Date.now() + 3600e3);
+    const pool = await createPool({ config: s.config, db: s.db, providers });
+    try {
+      await logged(s, async () => {
+        const calls = [];
+        const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'opus', run: mixedRunner(calls, 'opus'), waitSec: 0 });
+        assert.equal(r.ok, false);
+        assert.equal(r.reason, 'unavailable');
+        const l = await pool.lease({ task: 't', provider: 'claude', model: 'claude-opus-4-1', waitSec: 0 });
+        assert.equal(l.reason, 'unavailable');
+        assert.deepEqual(calls, []);
+      });
+      assert.equal(usedC(s).length, 0, '假 claude 紀錄裡沒有 c 的設定資料夾');
+    } finally { pool.close(); }
+  }
+  // 借出中
+  {
+    const s = setupMixed();
+    const pool = await createPool({ config: s.config, db: s.db, providers });
+    try {
+      await logged(s, async () => {
+        const l = await pool.lease({ task: '修理', provider: 'claude', model: 'opus', waitSec: 0 });
+        assert.equal(l.account, 'd');
+        const calls = [];
+        const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'opus', run: mixedRunner(calls, 'opus'), waitSec: 0 });
+        assert.equal(r.reason, 'busy');
+        const l2 = await pool.lease({ task: 't', provider: 'claude', model: 'opus', waitSec: 0 });
+        assert.equal(l2.reason, 'busy');
+        assert.deepEqual(calls, []);
+        pool.returnLease(l.leaseId, { ok: true });
+      });
+      assert.equal(usedC(s).length, 0);
+    } finally { pool.close(); }
+  }
+  // 停用
+  {
+    const s = setupMixed();
+    s.db.accounts.setEnabled('d', false);
+    const pool = await createPool({ config: s.config, db: s.db, providers });
+    try {
+      await logged(s, async () => {
+        const calls = [];
+        const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'opus', run: mixedRunner(calls, 'opus'), waitSec: 0 });
+        assert.equal(r.reason, 'unavailable');
+        const l = await pool.lease({ task: 't', provider: 'claude', model: 'opus', waitSec: 0 });
+        assert.equal(l.reason, 'unavailable');
+        const ls = await pool.lease({ task: 't', provider: 'claude', model: 'opus', keyClass: 'priority', strict: true, waitSec: 0 });
+        assert.equal(ls.reason, 'unavailable');
+        // 不帶 strict 的 priority：沿用現有行為（全部停用時是 busy），一樣不會落到 c
+        const lp = await pool.lease({ task: 't', provider: 'claude', model: 'opus', keyClass: 'priority', waitSec: 0 });
+        assert.equal(lp.leaseId, undefined);
+        assert.deepEqual(calls, []);
+      });
+      assert.equal(usedC(s).length, 0);
+    } finally { pool.close(); }
+  }
+});
+
+test('opus：d 冷卻中 priority 照用 d，也不會落到 c', async () => {
+  const s = setupMixed();
+  s.db.cooldowns.set('d', Date.now() + 3600e3);
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    await logged(s, async () => {
+      const calls = [];
+      const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'opus', keyClass: 'priority', run: mixedRunner(calls, 'opus') });
+      assert.equal(r.account, 'd');
+      assert.deepEqual(calls, ['d:claude']);
+    });
+    assert.equal(usedC(s).length, 0);
+  } finally { pool.close(); }
+});
+
+test('設定上沒有帳號允許該模型：bad_model（opus、claude-opus-4-1、fable 變體），什麼都不叫', async () => {
+  const s = setupMixed();
+  s.config.accounts = s.config.accounts.filter((x) => x.name !== 'd'); // 只有 a、c
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    await logged(s, async () => {
+      const calls = [];
+      for (const model of ['opus', 'claude-opus-4-1', ' Opus ', 'fable', 'claude-fable[1m]']) {
+        const r = await pool.withAccount({ task: 't', provider: 'claude', model, run: mixedRunner(calls, model) });
+        assert.deepEqual(r, { ok: false, reason: 'bad_model' }, model);
+        const l = await pool.lease({ task: 't', provider: 'claude', model, keyClass: 'priority', strict: true });
+        assert.deepEqual(l, { ok: false, reason: 'bad_model' }, model);
+      }
+      // agy 帳號不限模型，Fable 一樣擋
+      for (const model of ['fable', 'fable[1m]']) {
+        assert.deepEqual(await pool.withAccount({ task: 't', model, run: mixedRunner(calls, model) }), { ok: false, reason: 'bad_model' });
+        assert.deepEqual(await pool.lease({ task: 't', model }), { ok: false, reason: 'bad_model' });
+      }
+      assert.deepEqual(calls, []);
+    });
+    assert.equal(readLog(s.claudeLog).length, 0);
+    assert.equal(readLog(s.agyLog).length, 0);
+    assert.equal(s.db.leases.open().length, 0);
+  } finally { pool.close(); }
+});
+
+test('lease 不帶 provider 只借 agy 帳號', async () => {
+  const s = setupMixed();
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    const l = await pool.lease({ task: '試玩', minutes: 10, waitSec: 0 });
+    assert.equal(l.account, 'a');
+    const l2 = await pool.lease({ task: '試玩2', minutes: 10, waitSec: 0 });
+    assert.equal(l2.reason, 'busy', 'a 借走後不會借到 c、d');
+    pool.returnLease(l.leaseId, { ok: true });
+  } finally { pool.close(); }
+});
+
+test('strict：c、d 五小時都低於 15 時 priority 借 sonnet 回 unavailable；不帶 strict 照舊借得到', async () => {
+  const s = setupMixed({ usage: { c: claudeUsage(90, 10), d: claudeUsage(95, 10) } });
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    const l = await pool.lease({ provider: 'claude', model: 'sonnet', keyClass: 'priority', strict: true, task: '修理', waitSec: 0 });
+    assert.equal(l.ok, false);
+    assert.equal(l.reason, 'unavailable');
+    assert.equal(l.leaseId, undefined);
+    assert.equal(s.db.leases.open().length, 0);
+    assert.ok(lockFree(s.accounts[1].lockFile) && lockFree(s.accounts[2].lockFile), '沒握任何鎖');
+    const l2 = await pool.lease({ provider: 'claude', model: 'sonnet', keyClass: 'priority', task: '修理', waitSec: 0 });
+    assert.ok(l2.leaseId);
+    assert.ok(['c', 'd'].includes(l2.account));
+    pool.returnLease(l2.leaseId, { ok: true });
+  } finally { pool.close(); }
+});
+
+test('strict：週額度用光或冷卻中也不借', async () => {
+  const s = setupMixed({ usage: { c: claudeUsage(0, 100) } });
+  s.db.cooldowns.set('d', Date.now() + 3600e3);
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    const l = await pool.lease({ provider: 'claude', model: 'sonnet', keyClass: 'priority', strict: true, task: '修理', waitSec: 0 });
+    assert.equal(l.reason, 'unavailable');
+    assert.equal(s.db.leases.open().length, 0);
+  } finally { pool.close(); }
+});
+
+test('d 週剩 15（低於保留線 20）：normal 的 haiku 只派 c；priority 的 lease 借得到 d', async () => {
+  const s = setupMixed({ usage: { c: claudeUsage(0, 10), d: claudeUsage(0, 85) }, mode: { c: 'error' } });
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    await logged(s, async () => {
+      const calls = [];
+      const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'haiku', run: mixedRunner(calls, 'haiku') });
+      // c 失敗也不會換到 d：d 被保留線排除，不在候選裡
+      assert.equal(r.reason, 'all_failed');
+      assert.deepEqual(calls, ['c:claude']);
+      assert.deepEqual(r.attempts.map((x) => x.account), ['c']);
+    });
+    const l = await pool.lease({ provider: 'claude', model: 'opus', keyClass: 'priority', task: '修理', waitSec: 0 });
+    assert.equal(l.account, 'd');
+    pool.returnLease(l.leaseId, { ok: true });
+  } finally { pool.close(); }
+});
+
+test('額度：claude 帳號用 claude 的 fetchUsage（設定資料夾、剩餘＝100－已用）；status 每筆帶 provider', async () => {
+  const s = setupMixed({ usage: { a: usageText(80, 60, Date.now() + 3600e3, Date.now() + 86400e3), c: claudeUsage(30, 40) } });
+  const sch = fakeScheduler();
+  const pool = await createPool({ config: s.config, db: s.db, providers, autoRefresh: true, scheduler: sch });
+  try {
+    await logged(s, async () => {
+      await pool.ready;
+      await pool.refreshing;
+    });
+    const usageCalls = readLog(s.claudeLog).filter((l) => l.args[1] === '/usage');
+    assert.deepEqual(usageCalls.map((l) => l.configDir).sort(), [s.home.c, s.home.d].sort());
+    assert.deepEqual(usageCalls[0].args, ['-p', '/usage', '--output-format', 'text', '--no-session-persistence']);
+    const st = pool.status();
+    assert.deepEqual(st.map((x) => [x.name, x.provider]), [['a', 'agy'], ['c', 'claude'], ['d', 'claude']]);
+    assert.equal(st.find((x) => x.name === 'a').usage.five, 80);
+    assert.equal(st.find((x) => x.name === 'c').usage.five, 70);
+    assert.equal(st.find((x) => x.name === 'c').usage.week, 60);
+    assert.equal(st.find((x) => x.name === 'd').usage, undefined, 'd 沒有 fake-usage.txt：讀不到');
+  } finally { pool.close(); }
+});
+
+test('claude 帳號撞額度：用 claude 的 fetchUsage 重讀並冷卻，下一次換別的帳號', async () => {
+  const s = setupMixed({ usage: { c: claudeUsage(0, 0), d: claudeUsage(0, 0) }, mode: { c: 'quota' } });
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    const calls = [];
+    const r = await pool.withAccount({ task: 't', provider: 'claude', model: 'sonnet', run: mixedRunner(calls, 'sonnet') });
+    assert.equal(r.ok, true);
+    assert.deepEqual(calls, ['c:claude', 'd:claude']);
+    assert.ok(s.db.cooldowns.get('c') > Date.now());
+  } finally { pool.close(); }
+});
+
+test('keepOneForChat 只看同一個 provider：a 冷卻不影響借 d；c 冷卻時借 d 被拒；claude 帳號不算 agy 的備用', async () => {
+  {
+    const s = setupMixed({ extra: { keepOneForChat: true } });
+    s.db.cooldowns.set('a', Date.now() + 3600e3);
+    const pool = await createPool({ config: s.config, db: s.db, providers });
+    try {
+      const l = await logged(s, () => pool.lease({ provider: 'claude', model: 'opus', task: '修理', minutes: 10, waitSec: 0 }));
+      assert.equal(l.account, 'd', 'c 還能代跑，a 的狀態不擋');
+      assert.equal(usedC(s).length, 0, '判斷備用時不為 c 跑任何指令（只讀快取）');
+      pool.returnLease(l.leaseId, { ok: true });
+    } finally { pool.close(); }
+  }
+  {
+    const until = Date.now() + 3600e3;
+    const s = setupMixed({ extra: { keepOneForChat: true } });
+    s.db.cooldowns.set('c', until);
+    const pool = await createPool({ config: s.config, db: s.db, providers });
+    try {
+      const l = await pool.lease({ provider: 'claude', model: 'opus', task: '修理', minutes: 10, waitSec: 0 });
+      assert.equal(l.reason, 'busy');
+      assert.equal(l.why, 'keep_for_chat', 'a 閒著也不算 claude 的備用');
+      assert.equal(l.retryAt, until);
+      // agy 只有 a 一個：借 a 會讓 agy 沒得代跑，c、d 不算
+      const la = await pool.lease({ task: '試玩', minutes: 10, waitSec: 0 });
+      assert.equal(la.why, 'keep_for_chat');
+    } finally { pool.close(); }
+  }
+});
+
+test('MCP 狀態檔只對 agy 帳號：claude 帳號啟動不還原、lease 不跳過', async () => {
+  const s = setupMixed();
+  fs.writeFileSync(path.join(s.dataDir, 'mcp-c.json'), JSON.stringify({ nonce: 'n', names: ['s1'] }));
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    await logged(s, async () => {
+      await pool.ready;
+      assert.equal(pool.status().find((x) => x.name === 'c').restoring, false);
+      const l = await pool.lease({ provider: 'claude', model: 'sonnet', task: '修理', minutes: 10, waitSec: 0 });
+      assert.ok(['c', 'd'].includes(l.account));
+      pool.returnLease(l.leaseId, { ok: true });
+      // 借 c：d 先借走，剩 c（有狀態檔也借得到）
+      const ld = await pool.lease({ provider: 'claude', model: 'opus', task: '修理', minutes: 10, waitSec: 0 });
+      const lc = await pool.lease({ provider: 'claude', model: 'sonnet', task: '修理', minutes: 10, waitSec: 0 });
+      assert.equal(ld.account, 'd');
+      assert.equal(lc.account, 'c');
+      pool.returnLease(ld.leaseId, { ok: true });
+      pool.returnLease(lc.leaseId, { ok: true });
+    });
+    assert.equal(readLog(s.agyLog).filter((a) => a[0] === 'mcp').length, 0, '沒對任何帳號跑 agy mcp');
+    assert.ok(fs.existsSync(path.join(s.dataDir, 'mcp-c.json')));
+  } finally { pool.close(); }
+});
+
+test('只給 provider 時當成 { agy: provider }；有帳號的供應商沒給就拒絕啟動', async () => {
+  const s = setupMixed();
+  await assert.rejects(createPool({ config: s.config, db: s.db, provider }), (e) => e.code === 'provider_missing' && e.account === 'c');
+  const s2 = setup();
+  const pool = await createPool({ config: s2.config, db: s2.db, provider });
+  const r = await pool.withAccount({ task: 't', run: runner([]) });
+  assert.equal(r.ok, true);
   pool.close();
 });

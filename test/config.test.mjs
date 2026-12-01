@@ -13,7 +13,7 @@ function load(extra = {}, acct = {}) {
 }
 
 test('provider 只接受 agy、claude', () => {
-  assert.throws(() => load({}, { provider: 'gpt' }));
+  assert.throws(() => load({}, { provider: 'gpt' }), /provider 只能是/);
   assert.equal(load({}, { provider: 'claude', models: ['haiku'] }).accounts[0].provider, 'claude');
 });
 

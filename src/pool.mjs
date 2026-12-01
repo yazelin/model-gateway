@@ -297,7 +297,7 @@ export async function createPool({ config, db, provider, now = Date.now, dataDir
       }
       if (signal?.aborted && !res.ok) return { ...res, ok: false, reason: 'aborted', account: name };
       if (res.ok || !RETRY_REASONS.has(res.reason)) return { ...res, account: name };
-      attempts.push({ account: name, reason: res.reason, detail: res.detail });
+      attempts.push({ account: name, reason: res.reason, detail: res.detail, ...(res.privateDetail ? { privateDetail: String(res.privateDetail).slice(0, 300) } : {}) });
     }
     // 一個帳號都沒真的試到（鎖都被別人拿著）：暫時的，回 busy（API 對應 429），不是 all_failed（502）
     if (!attempts.length) return { ok: false, reason: 'busy', retryAt: busyRetryAt() };

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseUsage, looksLikeQuotaError, runAgy, chat, restoreMcp } from '../src/providers/agy.mjs';
+import { parseUsage, looksLikeQuotaError, runAgy, chat, restoreMcp, fetchUsage } from '../src/providers/agy.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agy-test-'));
@@ -369,4 +369,28 @@ test('chat：黏在一起但最後一份不完整時，取前面那份完整的'
     const r = await chat({ bin, home: tmp(), model: 'm', prompt: 'x', schema: '{}', timeoutSec: 10 });
     assert.deepEqual(r.json, { k: 1 });
   });
+});
+
+test('runAgy：input 寫進 stdin、env 併進子程序環境', async () => {
+  const r = await runAgy({ bin: 'cat', input: 'from stdin' });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, 'from stdin');
+  const e = await runAgy({ bin: 'sh', args: ['-c', 'printf %s "$GW_TEST_VAR"'], env: { GW_TEST_VAR: 'v1' } });
+  assert.equal(e.stdout, 'v1');
+});
+
+test('runAgy：沒給 input 時 stdin 是 ignore（讀到立即結束）', async () => {
+  const r = await runAgy({ bin: 'cat' });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, '');
+});
+
+test('fetchUsage：跑 -p /usage 並解析；結束碼非 0 回 undefined', async () => {
+  await withEnv({ FAKE_AGY_USAGE: USAGE }, async () => {
+    const u = await fetchUsage({ bin, home: tmp() });
+    assert.equal(u.five, 94);
+    assert.equal(u.week, 50);
+  });
+  await withEnv({ FAKE_AGY_USAGE: '' }, async () => assert.equal(await fetchUsage({ bin, home: tmp() }), undefined));
+  assert.equal(await fetchUsage({ bin: 'false', home: tmp() }), undefined);
 });

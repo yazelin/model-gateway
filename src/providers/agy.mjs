@@ -44,16 +44,22 @@ const MAX_OUT = 1024 * 1024; // 每個輸出串流最多保留 1 MB（以字元�
 // 逾時先對整個程序群組送 SIGTERM，killMs 後再 SIGKILL。程序結束（或逾時）後再等 graceMs，
 // 管線還沒關（孫程序脫離群組握著管線）就強制關閉管線並回傳，不會永遠卡住。
 // signal（AbortSignal）取消時跟逾時一樣殺掉整個程序群組，回傳 aborted:true。
-export function runAgy({ bin = 'agy', home, args = [], timeoutMs = 240000, graceMs = 2000, killMs = 2000, signal }) {
+// env 併進子程序環境；input 有給就用 pipe 寫進 stdin 後關閉，沒給維持 ignore。
+export function runAgy({ bin = 'agy', home, args = [], timeoutMs = 240000, graceMs = 2000, killMs = 2000, signal, env: extraEnv, input }) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     if (signal?.aborted) {
       resolve({ code: null, stdout: '', stderr: '', ms: 0, timedOut: false, truncated: false, spawnError: false, aborted: true });
       return;
     }
-    const env = { ...process.env };
+    const env = { ...process.env, ...(extraEnv || {}) };
     if (home) env.HOME = home;
-    const child = spawn(bin, args, { cwd: '/tmp', env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const hasInput = input !== undefined && input !== null;
+    const child = spawn(bin, args, { cwd: '/tmp', env, detached: true, stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    if (hasInput) {
+      child.stdin.on('error', () => { /* 子程序沒讀完就結束：忽略 EPIPE */ });
+      child.stdin.end(input);
+    }
     let stdout = '', stderr = '', done = false, timedOut = false, truncated = false, spawnError = false, aborted = false;
     let exitCode = null;
     const timers = [];
@@ -95,6 +101,12 @@ export function runAgy({ bin = 'agy', home, args = [], timeoutMs = 240000, grace
     child.on('exit', (code) => { exitCode = code; later(() => finish(code), graceMs); });
     child.on('close', (code) => finish(code));
   });
+}
+
+// 查額度：跑 `-p /usage`，結束碼非 0 或解析不了回 undefined（挑帳號時視為可用）。
+export async function fetchUsage({ bin = 'agy', home, timeoutMs = 20000 }) {
+  const r = await runAgy({ bin, home, args: ['-p', '/usage'], timeoutMs });
+  return r.code === 0 ? parseUsage(r.stdout) : undefined;
 }
 
 // 解析 `agy mcp list`：欄位 NAME TYPE STATUS COMMAND/URL，回傳 { 名稱: 'enabled'|'disabled' }。

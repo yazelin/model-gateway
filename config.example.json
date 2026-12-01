@@ -20,8 +20,19 @@
       "callerHomes": {},
       "mcpOff": ["story-tools", "browser-tools", "remote-desktop"],
       "enabled": true
+    },
+    {
+      "name": "c",
+      "label": "claude 帳號",
+      "provider": "claude",
+      "models": ["haiku", "sonnet", "claude-haiku-*", "claude-sonnet-*"],
+      "home": "/data/claude-homes/c",
+      "lockFile": "/data/locks/c.lock",
+      "enabled": true
     }
   ],
+  "claudeBin": "claude",
+  "blockedModels": [],
   "thresholds": { "min5h": 15, "reserveWeek": 20 },
   "retentionDays": 7,
   "dataDir": "/app/data",

@@ -106,6 +106,19 @@ test('chat：額度錯誤回 quota、程序錯誤回 error', async () => {
   });
 });
 
+test('chat：模型名稱失效（stderr 或 stdout JSON 的 error）回 bad_model', async () => {
+  for (const mode of ['badmodel', 'badmodeljson']) {
+    await withEnv({ FAKE_AGY_MODE: mode }, async () => {
+      const r = await chat({ bin, home: tmp(), model: 'gone-model', prompt: 'x', timeoutSec: 10 });
+      assert.equal(r.ok, false, mode);
+      assert.equal(r.reason, 'bad_model', mode);
+      assert.equal(r.detail, 'bad_model', mode);
+      assert.equal(typeof r.privateDetail, 'string', mode);
+      assert.ok(r.privateDetail.length <= 300, mode);
+    });
+  }
+});
+
 test('chat：逾時回 error，且整個程序群組被殺', async () => {
   const childFile = path.join(tmp(), 'child.pid');
   await withEnv({ FAKE_AGY_MODE: 'sleep', FAKE_AGY_SLEEP: '30', FAKE_AGY_CHILD: childFile }, async () => {
@@ -293,8 +306,8 @@ test('exit 0 且 stdout 不是 JSON，即使含額度字樣也是 bad_output；�
 });
 
 test('detail 只會是固定代碼', async () => {
-  const ok = /^(timeout|exit:\d+|spawn_error|quota|mcp_disable_failed)$/;
-  for (const [vars, want] of [[{ FAKE_AGY_MODE: 'quota' }, 'quota'], [{ FAKE_AGY_MODE: 'error' }, 'exit:2']]) {
+  const ok = /^(timeout|exit:\d+|spawn_error|quota|bad_model|mcp_disable_failed)$/;
+  for (const [vars, want] of [[{ FAKE_AGY_MODE: 'quota' }, 'quota'], [{ FAKE_AGY_MODE: 'error' }, 'exit:2'], [{ FAKE_AGY_MODE: 'badmodel' }, 'bad_model']]) {
     await withEnv(vars, async () => {
       const r = await chat({ bin, home: tmp(), model: 'm', prompt: 'x', timeoutSec: 10 });
       assert.equal(r.detail, want);

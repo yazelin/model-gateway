@@ -134,6 +134,19 @@ test('全部帳號失敗回 502 all_failed，不含私有欄位與路徑', async
   await s.stop();
 });
 
+test('模型名稱失效回 400 bad_model、只試一個帳號，並寫進請求紀錄', async () => {
+  const s = await boot({ names: ['a', 'b'], mode: { a: 'badmodel', b: 'badmodel' } });
+  const r = await s.call('/v1/chat', { method: 'POST', key: s.keys.normal, body: chatBody() });
+  assert.equal(r.status, 400);
+  assert.deepEqual(r.json, { ok: false, reason: 'bad_model' });
+  assert.ok(!r.text.includes(s.root));
+  const rows = s.db.requests.list();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].reason, 'bad_model');
+  assert.ok(String(rows[0].response).includes('not recognized as a known model'), String(rows[0].response));
+  await s.stop();
+});
+
 // 主機上另一個程序拿住鎖檔；回傳放開的函式（可重複呼叫）
 async function holdExternally(lockFile) {
   const { spawn } = await import('node:child_process');

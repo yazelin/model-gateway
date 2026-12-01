@@ -11,6 +11,8 @@ const acctInner = (name, labels) => {
   const label = labels?.get(name);
   return `<b>${esc(label || name)}</b>${label ? `<small>${esc(name)}</small>` : ''}`;
 };
+// 帳號的供應商標籤（agy／claude）
+const provTag = (s) => `<span class="prov">${esc(s.provider ?? 'agy')}</span>`;
 export const acct = (name, labels) => (name == null || name === '' ? '<span class="muted">—</span>' : `<span class="acct">${acctInner(name, labels)}</span>`);
 // 金鑰名稱；有備註時滑鼠移上去看得到
 const keyLabel = (id, keys) => {
@@ -104,7 +106,7 @@ export function overviewPage({ status, labels, colors, leases, today, stats, thr
 
   const cards = status.map((s) => {
     const u = s.usage, a = stats.byAccount.get(s.name) ?? { ok: 0, fail: 0 };
-    return `<div class="account-card"><div class="account-head"><span class="acct"><i class="dot ${colors.get(s.name)}"></i>${acctInner(s.name, labels)}</span>${stateChip(s, now, tz)}</div>
+    return `<div class="account-card"><div class="account-head"><span class="acct"><i class="dot ${colors.get(s.name)}"></i>${acctInner(s.name, labels)}${provTag(s)}</span>${stateChip(s, now, tz)}</div>
 ${meter('五小時', u?.five, u?.fiveReset, thresholds.min5h, '低於門檻，暫不挑', now, tz)}
 ${meter('每週', u?.week, u?.weekReset, thresholds.reserveWeek, '只給優先金鑰', now, tz)}
 <div class="account-stats"><div><strong>${n(a.ok + a.fail)}</strong><span>24 小時請求</span></div><div><strong>${n(a.ok)}</strong><span>成功</span></div><div><strong>${n(a.fail)}</strong><span>失敗</span></div><div><strong>${rate(a.ok, a.fail)}</strong><span>成功率</span></div></div>
@@ -140,7 +142,7 @@ export function keysPage({ base, csrf, keys, tz, created }) {
 
 export function accountsPage({ base, csrf, status, labels, colors, thresholds }) {
   const act = `${esc(base)}/admin/accounts`;
-  const rows = status.map((s) => `<tr><td><span class="acct"><i class="dot ${colors.get(s.name)}"></i>${acctInner(s.name, labels)}</span></td><td>${s.enabled ? '<span class="chip chip-ok">啟用</span>' : '<span class="chip chip-mute">停用</span>'}</td>
+  const rows = status.map((s) => `<tr><td><span class="acct"><i class="dot ${colors.get(s.name)}"></i>${acctInner(s.name, labels)}${provTag(s)}</span></td><td>${s.enabled ? '<span class="chip chip-ok">啟用</span>' : '<span class="chip chip-mute">停用</span>'}</td>
 <td class="actions"><form method="post" action="${act}">${csrfField(csrf)}<input type="hidden" name="action" value="toggle"><input type="hidden" name="name" value="${esc(s.name)}"><input type="hidden" name="enabled" value="${s.enabled ? 0 : 1}"><button class="${s.enabled ? 'ghost' : ''}">${s.enabled ? '停用' : '啟用'}</button></form></td></tr>`).join('');
   return `<section><div class="section-title"><h2>帳號</h2><span>停用的帳號不會被挑到</span></div>${table(['帳號', '狀態', '操作'], rows || empty(3, '沒有設定帳號'))}</section>
 <section><div class="section-title"><h2>門檻</h2><span>存進資料庫，下一次挑帳號就生效</span></div>

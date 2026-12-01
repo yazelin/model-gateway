@@ -56,6 +56,7 @@ section{background:var(--card);backdrop-filter:blur(8px);border:1px solid var(--
 .account-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
 .acct{display:inline-flex;align-items:baseline;gap:6px;min-width:0;flex-wrap:wrap}
 .acct b{font-weight:600;color:var(--ink)}
+.acct .prov{color:var(--muted);font-size:11px;border:1px solid var(--line,#e2e8f0);border-radius:999px;padding:0 7px;margin-left:2px}
 .acct small{color:var(--muted);font-size:12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 .account-head .acct b{font-size:15.5px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:3px;flex:none;align-self:center}

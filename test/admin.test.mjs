@@ -12,12 +12,14 @@ import { createPool } from '../src/pool.mjs';
 import { createApi } from '../src/api.mjs';
 import { hashPassword, verifyPassword } from '../src/admin.mjs';
 import * as agy from '../src/providers/agy.mjs';
+import * as claude from '../src/providers/claude.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const provider = { ...agy, bin: path.join(here, 'fake-agy.mjs') };
+const providers = { agy: provider, claude: { ...claude, bin: path.join(here, 'fake-claude.mjs') } };
 const PASS = 'correct horse';
 
-async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usage = {}, labels = {}, root = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-test-')), clockStart = Date.now() } = {}) {
+async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], claudeNames = [], usage = {}, labels = {}, root = fs.mkdtempSync(path.join(os.tmpdir(), 'admin-test-')), clockStart = Date.now() } = {}) {
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, { recursive: true });
   const accounts = names.map((name) => {
@@ -25,7 +27,8 @@ async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usa
     fs.mkdirSync(home, { recursive: true });
     if (usage[name]) fs.writeFileSync(path.join(home, 'fake-usage.txt'), usage[name]);
     fs.writeFileSync(path.join(root, name + '.lock'), '');
-    return { name, label: labels[name] ?? null, provider: 'agy', home, lockFile: path.join(root, name + '.lock'), callerHomes: {}, enabled: true, mcpOff: [] };
+    const isClaude = claudeNames.includes(name);
+    return { name, label: labels[name] ?? null, provider: isClaude ? 'claude' : 'agy', ...(isClaude ? { models: ['haiku'] } : {}), home, lockFile: path.join(root, name + '.lock'), callerHomes: {}, enabled: true, mcpOff: [] };
   });
   const config = {
     accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, publicPrefix, ...(trustedProxies ? { trustedProxies } : {}),
@@ -33,8 +36,8 @@ async function boot({ publicPrefix = '', trustedProxies, names = ['a', 'b'], usa
   };
   const clock = { t: clockStart };
   const db = openDb(dataDir);
-  const pool = await createPool({ config, db, provider });
-  const api = createApi({ config, db, pool, provider, now: () => clock.t });
+  const pool = await createPool({ config, db, providers });
+  const api = createApi({ config, db, pool, providers, now: () => clock.t });
   await new Promise((r) => api.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${api.server.address().port}`;
   const req = async (p, { method = 'GET', form, cookie, ip, auth } = {}) => {
@@ -549,5 +552,16 @@ test('簽章不對、資料庫沒有這筆、或已過期的 session 都無效�
   assert.equal(s.db.sessions.purge(s.clock.t), 1);
   assert.equal(s.db.sessions.expiresAt('old'), null);
   assert.ok(s.db.sessions.expiresAt('fresh'));
+  await s.stop();
+});
+
+test('總覽與帳號頁每個帳號名稱旁標供應商', async () => {
+  const s = await boot({ claudeNames: ['b'] });
+  const ok = await s.login();
+  for (const p of ['/admin', '/admin/accounts']) {
+    const t = (await s.req(p, { cookie: ok.cookie })).text;
+    assert.equal((t.match(/class="prov">claude</g) ?? []).length, 1, p);
+    assert.equal((t.match(/class="prov">agy</g) ?? []).length, 1, p);
+  }
   await s.stop();
 });

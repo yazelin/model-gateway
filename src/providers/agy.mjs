@@ -31,6 +31,13 @@ export function looksLikeQuotaError(text = '') {
   return /quota|RESOURCE_EXHAUSTED|credits balance is too low|rate limit(ed)? exceeded|\bHTTP 429\b|status[ :]*429|429 Too Many|\b429\b.*(quota|rate)/i.test(text);
 }
 
+// 模型名稱失效（供應商下架或改名）：agy 回
+// `error: invalid model selection (--model "…") : model … is not recognized as a known model`。
+// 每個帳號都會得到同樣結果，所以另成 bad_model，不換帳號。
+export function looksLikeBadModel(text = '') {
+  return /invalid model selection|not recognized as a known model/i.test(text);
+}
+
 const MAX_OUT = 1024 * 1024; // 每個輸出串流最多保留 1 MB（以字元計），超過只留開頭
 
 // 執行 agy。HOME 指到該帳號的家目錄，cwd 固定 /tmp。
@@ -238,6 +245,7 @@ async function callModel({ bin, home, model, prompt, schema, timeoutSec, timeout
   if (r.code !== 0) {
     // 只看 stderr 與 stdout JSON 的 error 欄位，不看一般模型文字
     const errField = j && j.error != null ? (typeof j.error === 'string' ? j.error : JSON.stringify(j.error)) : '';
+    if (looksLikeBadModel(`${r.stderr}\n${errField}`)) return { ok: false, reason: 'bad_model', detail: 'bad_model', privateDetail: `${r.stderr}\n${errField}`.trim().slice(0, 300) };
     if (looksLikeQuotaError(`${r.stderr}\n${errField}`)) return { ok: false, reason: 'quota', detail: 'quota', privateDetail: priv };
     return { ok: false, reason: 'error', detail: `exit:${r.code}`, privateDetail: priv };
   }

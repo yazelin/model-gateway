@@ -42,6 +42,11 @@ services:
       # agy 程式所在資料夾（唯讀）：映像不內建 agy，從主機掛進來；Dockerfile 已把 /opt/agy/bin 放進 PATH。
       # 請放真的 agy 執行檔所在的資料夾，並確認它在容器（Debian）裡跑得起來。
       - /opt/agy/bin:/opt/agy/bin:ro
+      # claude 帳號（有的話）：每個帳號一個資料夾，當作 CLAUDE_CONFIG_DIR，config 的 accounts[].home 指到容器內路徑。
+      # 鎖檔照上面的做法放進同一個鎖檔資料夾（例如 c.lock）。
+      # - /srv/claude-homes/c:/data/claude-homes/c
+      # Claude CLI 唯讀掛進容器（映像不內建）；config 的 claudeBin 填容器內路徑，例如 /opt/claude/bin/claude。
+      # - /opt/claude:/opt/claude:ro
     networks:
       - nginx_bridge_network
 

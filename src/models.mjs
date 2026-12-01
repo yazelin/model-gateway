@@ -12,7 +12,12 @@ export function matchModel(pattern, model) {
   return p.endsWith('*') ? m.startsWith(p.slice(0, -1)) : p === m;
 }
 
+// 硬規定：正規化後以 fable 或 claude-fable 開頭的一律封鎖（fable[1m]、fable-5、claude-fable[1m]…），設定拿不掉。
+const BLOCKED_PREFIXES = Object.freeze(['fable', 'claude-fable']);
+
 export function isBlocked(model, extra = []) {
+  const m = normModel(model);
+  if (BLOCKED_PREFIXES.some((p) => m.startsWith(p))) return true;
   return [...BLOCKED_MODELS, ...extra].some((p) => matchModel(p, model));
 }
 

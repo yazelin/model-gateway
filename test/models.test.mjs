@@ -33,3 +33,12 @@ test('allows：帳號清單與 Fable 封鎖', () => {
   assert.equal(allows({ models: ['claude-*'] }, 'claude-fable-1'), false);
   assert.equal(allows({ models: null }, 'gemini-3-flash'), true);
 });
+
+test('isBlocked：fable、claude-fable 開頭的變體一律擋（含 [1m]、-5），allows 也擋', () => {
+  for (const m of ['fable[1m]', 'Fable-5', ' FABLE[1M] ', 'claude-fable[1m]', 'claude-fable5', 'fablex']) {
+    assert.equal(isBlocked(m), true, m);
+    assert.equal(allows({ models: null }, m), false, m);
+    assert.equal(allows({ models: ['*'] }, m), false, m);
+  }
+  for (const m of ['claude-sonnet-4-5', 'opus', 'gemini-3-flash', 'x-fable']) assert.equal(isBlocked(m), false, m);
+});

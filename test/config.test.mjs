@@ -40,3 +40,11 @@ test('claudeBin 與 blockedModels 預設值與讀取', () => {
   assert.equal(c.claudeBin, '/x/claude');
   assert.deepEqual(c.blockedModels, ['x']);
 });
+
+test('blockedModels 每項要是非空字串', () => {
+  assert.throws(() => load({ blockedModels: [''] }), /blockedModels/);
+  assert.throws(() => load({ blockedModels: [1] }), /blockedModels/);
+  assert.throws(() => load({ blockedModels: 'x' }), /blockedModels/);
+  assert.deepEqual(load({ blockedModels: ['x-*'] }).blockedModels, ['x-*']);
+  assert.deepEqual(load({}).blockedModels, []);
+});

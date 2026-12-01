@@ -1,5 +1,12 @@
 import fs from 'node:fs';
 
+// blockedModels 沒寫是空陣列；寫了就必須是非空字串陣列
+function blockedModels(v) {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string' || !x.trim())) throw new Error('blockedModels 必須是非空字串陣列');
+  return v;
+}
+
 // 讀設定檔並補上預設值；帳號缺必要欄位就丟錯。
 export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json') {
   const raw = JSON.parse(fs.readFileSync(path, 'utf8'));
@@ -39,7 +46,7 @@ export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json')
     thresholds: { min5h: 15, reserveWeek: 20, ...(raw.thresholds || {}) },
     claudeBin: raw.claudeBin ?? 'claude',
     // 額外封鎖的模型，只會和內建封鎖清單合併
-    blockedModels: Array.isArray(raw.blockedModels) ? raw.blockedModels : [],
+    blockedModels: blockedModels(raw.blockedModels),
     retentionDays: raw.retentionDays ?? 7,
     dataDir: raw.dataDir ?? './data',
     // withAccount 等一把鎖最多幾秒，等不到就換下一個帳號

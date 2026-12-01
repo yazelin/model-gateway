@@ -40,7 +40,7 @@ export function exclusions(n, {
 
 export function pickOrder({
   accounts, usage = {}, cooldowns = {}, busy = new Set(), keyClass = 'normal',
-  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ,
+  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true,
 }) {
   const min5h = thresholds.min5h ?? 15;
   const reserveWeek = thresholds.reserveWeek ?? 20;
@@ -85,8 +85,8 @@ export function pickOrder({
   });
 
   if (usable.length) return { order: busyLast(usable.sort(sorter)) };
-  if (priority) {
-    // 全被排除仍照用：冷卻中的放最後，各組內維持原排序、忙的在後
+  if (priority && fallback) {
+    // 全被排除仍照用（fallback:false 時不照用，跟 normal 一樣回 unavailable）：冷卻中的放最後，各組內維持原排序、忙的在後
     const sorted = [...names].sort(sorter);
     return {
       order: [

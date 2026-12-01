@@ -165,3 +165,17 @@ test('fiveReset 已過去：retryAt 不早於 now', () => {
   assert.ok(r.retryAt >= now);
   assert.equal(r.retryAt, now + 60000);
 });
+
+test('fallback:false：priority 全被排除時不硬用，回 unavailable 與 retryAt', () => {
+  const usage = { A: { ...u(10, 50, '12-03'), fiveReset: now + 5000 }, B: u(80, 0, '12-07') };
+  const cooldowns = { C: now + 9000 };
+  const p = { ...base, keyClass: 'priority', accounts: acc('A', 'B', 'C'), usage, cooldowns };
+  assert.deepEqual(pickOrder({ ...p, fallback: false }), { order: [], reason: 'unavailable', retryAt: now + 5000 });
+  assert.deepEqual(pickOrder(p).order.length, 3, '預設 fallback:true 照舊全部照用');
+  // 週低於保留線對 priority 不算排除：fallback:false 仍然借得到
+  assert.deepEqual(pickOrder({ ...base, keyClass: 'priority', fallback: false, accounts: acc('A'), usage: { A: u(80, 15, '12-03') } }).order, ['A']);
+  // 只有一部分被排除：照常回可用的
+  assert.deepEqual(pickOrder({ ...p, fallback: false, usage: { ...usage, A: u(80, 50, '12-03') } }).order, ['A']);
+  // normal 不受 fallback 影響
+  assert.deepEqual(pickOrder({ ...p, keyClass: 'normal', fallback: false }), pickOrder({ ...p, keyClass: 'normal' }));
+});

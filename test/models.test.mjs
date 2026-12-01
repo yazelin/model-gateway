@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { BLOCKED_MODELS, normModel, matchModel, isBlocked, providerOf, allows } from '../src/models.mjs';
 
 test('isBlocked：Fable 各種寫法都擋', () => {
-  for (const m of ['fable', 'FABLE', ' Fable ', 'claude-fable-5', 'Claude-Fable-x']) assert.equal(isBlocked(m), true, m);
+  for (const m of ['fable', 'FABLE', ' Fable ', 'claude-fable', ' Claude-Fable ', 'claude-fable-5', 'Claude-Fable-x']) assert.equal(isBlocked(m), true, m);
   for (const m of ['sonnet', 'claude-sonnet-4-5']) assert.equal(isBlocked(m), false, m);
   assert.equal(isBlocked('x-1', ['x-*']), true);
   assert.ok(Object.isFrozen(BLOCKED_MODELS));

@@ -1,5 +1,5 @@
 // 模型名稱規則：封鎖清單、比對、判斷由哪種帳號跑、帳號是否允許該模型。
-export const BLOCKED_MODELS = Object.freeze(['fable', 'claude-fable-*']);
+export const BLOCKED_MODELS = Object.freeze(['fable', 'claude-fable', 'claude-fable-*']);
 
 export function normModel(m) {
   return String(m ?? '').trim().toLowerCase();

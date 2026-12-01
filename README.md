@@ -1,6 +1,6 @@
 # model-gateway
 
-通用的模型閘道：管理多個 CLI 模型帳號（目前支援 agy），依規則挑帳號，同一帳號同一時間只給一方使用，可把帳號整個借出，並留下請求與借出紀錄。
+通用的模型閘道：管理多個 CLI 模型帳號（支援 agy 與 claude 兩種供應商，照模型名稱分流），依規則挑帳號，同一帳號同一時間只給一方使用，可把帳號整個借出，並留下請求與借出紀錄。
 
 ## 它解決什麼問題
 
@@ -50,6 +50,15 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 
 每個帳號重複一次（不同的 home），並在設定檔 `accounts[].home` 指到對應資料夾。登入完成後再讓閘道使用；不要在閘道運作時用同一個 home 手動跑 CLI，要跑就先 `flock` 該帳號的鎖檔（見下面「鎖」）。
 
+claude 帳號用 `CLAUDE_CONFIG_DIR` 指到各自的資料夾，執行一次 `claude` 照畫面指示登入：
+
+```
+mkdir -p /srv/claude-homes/c
+CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊存在這個資料夾
+```
+
+設定檔 `accounts[].home` 填這個資料夾，`provider` 填 `claude`。
+
 ## 設定檔 config.json
 
 範例見 `config.example.json`。路徑一律是閘道看到的路徑（容器部署就是容器內路徑）。
@@ -58,12 +67,14 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 | --- | --- | --- |
 | `port` | 監聽埠 | `8790` |
 | `accounts` | 帳號清單，見下表 | 空 |
+| `claudeBin` | claude 執行檔路徑（容器部署時是容器內路徑） | `claude` |
+| `blockedModels` | 額外封鎖的模型名稱清單（結尾 `*` 是前綴比對，大小寫與前後空白不計）。內建一律封鎖 `fable` 與 `claude-fable` 開頭的所有寫法（例如 `fable[1m]`、`claude-fable-5`），這個清單只能加、不能把內建的拿掉；封鎖的模型不會派給任何帳號 | 空 |
 | `thresholds.min5h` | 五小時剩餘百分比低於此值的帳號排除 | `15` |
 | `thresholds.reserveWeek` | 週剩餘百分比低於此值的帳號只給 `priority` 金鑰用 | `20` |
 | `retentionDays` | 請求紀錄保留天數，過期自動刪 | `7` |
 | `dataDir` | 資料庫與暫存狀態資料夾（要可寫），資料庫檔權限 600；容器部署請填 `/app/data`，與 compose 掛載一致 | `./data` |
 | `lockWaitSec` | 代跑時等一把鎖最多幾秒，等不到換下一個帳號 | `60` |
-| `keepOneForChat` | `true` 時，借出（`/v1/lease`，含 `priority` 金鑰）只在「借出後還留著至少一個別的啟用帳號能代跑文字呼叫」時才成功。能代跑＝不在冷卻、沒被借出、五小時剩餘不低於 `min5h`（或未知）、週額度大於 0（或未知）；只是正在代跑一次短呼叫的帳號算能代跑。不符合就回 429 `busy`，帶 `why: "keep_for_chat"` 與 `retryAt`（別的帳號最早恢復的時間：借據到期、冷卻結束或額度重置；不知道就 60 秒後） | `false` |
+| `keepOneForChat` | `true` 時，借出（`/v1/lease`，含 `priority` 金鑰）只在「借出後還留著至少一個別的啟用帳號能代跑文字呼叫」時才成功。能代跑＝不在冷卻、沒被借出、五小時剩餘不低於 `min5h`（或未知）、週額度大於 0（或未知）；只看同一個供應商的帳號，而且額度還沒進快取的帳號當作「不知道」、不算能代跑（閘道不會為了知道而去查它）；只是正在代跑一次短呼叫的帳號算能代跑。不符合就回 429 `busy`，帶 `why: "keep_for_chat"` 與 `retryAt`（別的帳號最早恢復的時間：借據到期、冷卻結束或額度重置；不知道就 60 秒後） | `false` |
 | `publicPrefix` | 放在反向代理子路徑時填，例如 `/gateway`（只接受 `/` 開頭、每段限英數與 `._~-`，不合法拒絕啟動）；所有連結、表單、轉址與 cookie 路徑都帶這個前綴，cookie 加 Secure | 空字串 |
 | `trustedProxies` | 對端位址符合這個清單，才採用 `X-Real-IP` 當用戶端 IP。每項可為精確 IP 或 CIDR（IPv4、IPv6 皆可，例如 `172.16.0.0/12`、`::1/128`）。**放在 docker 的 nginx 後面時，nginx 是從 docker 網段（常見 172.x）連進來的，只留 loopback 的話所有訪客會被當成同一個 IP**，請加上該網路的網段（用 `docker network inspect nginx_bridge_network` 查 Subnet，或用 `docker network create --subnet` 固定網段）。 | `["127.0.0.1","::1"]` |
 | `admin.user` | 管理頁帳號 | `admin` |
@@ -78,7 +89,8 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 | --- | --- |
 | `name` | 帳號名稱（必填，唯一）；API 與紀錄都用這個名稱識別帳號 |
 | `label` | 管理頁顯示用的名稱（選填，60 字以內），例如「主要帳號」。有填時管理頁以 label 為主、`name` 小字附在旁邊；沒填只顯示 `name`。API 回應不含 label |
-| `provider` | 目前只有 `agy`（預設） |
+| `provider` | `agy`（預設）或 `claude`。claude 帳號的 `home` 當作 `CLAUDE_CONFIG_DIR`，額度用 `claude -p /usage` 查 |
+| `models` | 這個帳號允許的模型名稱清單（結尾 `*` 是前綴比對，例如 `claude-sonnet-*`）；沒寫＝不限。`provider` 是 `claude` 時必填。帳號只會被派到清單內的模型，封鎖清單永遠優先 |
 | `home` | 這個帳號的 home 資料夾（必填），執行 CLI 時 `HOME` 指向這裡 |
 | `lockFile` | 這個帳號的主機鎖檔（必填，必須事先存在） |
 | `callerHomes` | 借出帳號時，回給各呼叫端的 home 路徑對照，例如 `{ "caller-1": "/path/on/caller" }`。呼叫端可能是用不同路徑看到同一份登入檔（例如另一台機器、另一個掛載點）。借出時閘道把整份對照原樣放在 `homes` 回傳，呼叫端自己挑要用的那一個；沒設就是空物件 |
@@ -109,6 +121,7 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 - `prompt`、`model` 必填；`task` 只是紀錄用的標籤（預設 `chat`）。
 - `timeoutSec` 範圍 1 到 300（預設 180）；`waitSec` 是等鎖最多幾秒，範圍 0 到 120（預設 60，要快回的呼叫帶小一點）。
 - `schema` 可為物件或字串；有帶的話要求模型回符合的 JSON。
+- 照 `model` 決定供應商：`haiku`、`sonnet`、`opus` 與 `claude-` 開頭的名稱派給 claude 帳號，其他名稱派給 agy 帳號。封鎖的模型（含 `fable` 各種寫法與 `blockedModels`）先被擋掉，不會走到這一步。請求紀錄的 provider 欄位記實際用的供應商。
 
 成功回 200：
 
@@ -123,8 +136,8 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 | 狀態 | 回應 | 意思 |
 | --- | --- | --- |
 | 200 | `{ "ok": false, "reason": "bad_output" }` | 模型回的 JSON 壞掉或不符 `schema`；不重試、不換帳號 |
-| 400 | `bad_request`、`bad_json` | 缺必填欄位、本體不是 JSON 物件 |
-| 400 | `bad_model` | `model` 名稱失效（例如供應商下架或改名，agy 回 `invalid model selection`／`not recognized as a known model`）；每個帳號結果都一樣，所以不換帳號、只試一個。呼叫端要改模型名稱，建議把這個結果當成要馬上通知人的警報 |
+| 400 | `bad_request`、`bad_json` | 缺必填欄位（`model` 是空字串或全空白也算）、本體不是 JSON 物件 |
+| 400 | `bad_model` | `model` 在封鎖清單內（含 fable 各種寫法），或沒有任何帳號允許它：直接回，不碰帳號池，只留一筆請求紀錄。另外也用於 `model` 名稱失效（例如供應商下架或改名，agy 回 `invalid model selection`／`not recognized as a known model`）；每個帳號結果都一樣，所以不換帳號、只試一個。呼叫端要改模型名稱，建議把這個結果當成要馬上通知人的警報 |
 | 401 | `unauthorized` | 金鑰無效 |
 | 413 | `too_large` | 本體超過 1 MB |
 | 429 | `reserve` | 所有帳號都被排除，而這把金鑰是 `normal`（`priority` 不會得到這個結果，會照順序硬用） |
@@ -142,8 +155,8 @@ HOME=/srv/agy-homes/a agy        # 照畫面指示完成登入，之後登入資
 借出整個帳號給呼叫端自己用（例如呼叫端要直接跑互動式 CLI）：
 
 ```
-POST /v1/lease        { "task": "標籤", "minutes": 30, "waitSec": 60, "where": "借去哪裡" }
--> 200 { "leaseId": 17, "account": "a", "homes": { "caller-1": "/path/on/caller" } }
+POST /v1/lease        { "task": "標籤", "minutes": 30, "waitSec": 60, "where": "借去哪裡", "provider": "agy", "model": "...", "strict": false }
+-> 200 { "leaseId": 17, "account": "a", "provider": "agy", "homes": { "caller-1": "/path/on/caller" } }
 
 POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 -> 200 { "ok": true }
@@ -154,7 +167,9 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 - 只有借出時用的那把金鑰能歸還；用別的金鑰歸還回 403 `not_owner`，借據不動。
 - 借不到時與 chat 相同：429 `reserve`／`unavailable`／`busy`，500 `lock_error`／`internal`。`busy` 一樣帶 `retryAt`：有帳號借出時是最早的借據到期時間，否則是 60 秒後。
 - `homes` 是這個帳號整份 `callerHomes` 對照，呼叫端自己挑要用的路徑。
-- 借出不帶模型名稱，所以不會得到 `bad_model`。借用者拿到 HOME 後自己跑 agy，撞到模型名稱失效要自己辨認（同一段 `invalid model selection`／`not recognized as a known model` 訊息）。
+- `provider`（`agy` 或 `claude`，預設 `agy`，其他值回 400 `bad_request`）決定借哪一種帳號；回應的 `provider` 是借到的帳號的供應商。
+- `model` 選填：帶了就只借允許該模型的帳號；模型在封鎖清單內，或沒有任何該供應商的帳號允許它，回 400 `bad_model`。沒帶就不看模型。借出後借用者拿到 HOME 自己跑 CLI，撞到模型名稱失效要自己辨認（agy 是 `invalid model selection`／`not recognized as a known model` 訊息）。
+- `strict` 只有 `true` 才算：開了以後，帳號全被排除（例如週額度低於保留線）時即使是 `priority` 金鑰也不硬借，回 429 `unavailable`；沒開的 `priority` 金鑰維持原本「照順序硬用」。
 - 閘道重開（或當掉後再起來）時，還沒過期（借出時間＋`minutes`＋5 分鐘還在未來）的借據會重新拿鎖並握到歸還或到期，跟原本一樣可以歸還；重新拿到鎖之前這個帳號不會交給別人。接回的借據不還原 MCP（借用者可能正在用），留給歸還後下一次 chat 開頭還原；還有 MCP 狀態檔沒還原的帳號不會被借出。已經過期、或等不到鎖的借據標成 `restart`。
 
 ### POST /v1/usage/report
@@ -163,7 +178,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 
 ### GET /v1/accounts
 
-回陣列，每個帳號：`name`、`enabled`、`five`、`week`（剩餘百分比或 `null`）、`fiveReset`、`weekReset`（毫秒時間戳）、`usageAgeMin`（快取多久）、`cooling`、`coolUntil`、`leased`、`leaseTask`。不含路徑與 home。
+回陣列，每個帳號：`name`、`provider`（`agy` 或 `claude`）、`enabled`、`five`、`week`（剩餘百分比或 `null`）、`fiveReset`、`weekReset`（毫秒時間戳）、`usageAgeMin`（快取多久）、`cooling`、`coolUntil`、`leased`、`leaseTask`。不含路徑與 home。
 
 只讀快取、立刻回應；背景每 2 分鐘更新閒置帳號的額度（啟動時先更新一次）。帳號被借出、正在跑、還原中，或鎖被別的程序拿著時不更新，`usageAgeMin` 會照實變大。
 
@@ -177,7 +192,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 4. 查不到用量的帳號視為可用（快取超過 30 分鐘也視為查不到），排在有資訊的後面。
 5. 全部被排除時：`priority` 照第 2 步順序照用；`normal` 只有在「每個被排除的帳號都是因為週保留線」時才回 429 `reserve`；混有其他原因（冷卻、五小時不足、用光等）就回 429 `unavailable`，並帶 `retryAt`（最早可再試的時間）。
 
-額度用 `agy -p /usage` 查，快取 2 分鐘；挑帳號遇到過期快取會重查，背景每 2 分鐘更新閒置帳號的額度，帳號忙（被借出或正在跑）時不查、沿用快取。
+額度 agy 帳號用 `agy -p /usage` 查，claude 帳號用 `claude -p /usage` 查，快取 2 分鐘。claude 的 `/usage` 印的是已用百分比，閘道換算成剩餘＝100 減已用（最低 0）；輸出裡沒有 session 那一行時當作已用 0%（五小時剩餘 100%）。只有同供應商的帳號互相當備用，agy 與 claude 的額度各算各的；挑帳號遇到過期快取會重查，背景每 2 分鐘更新閒置帳號的額度，帳號忙（被借出或正在跑）時不查、沿用快取。
 
 ## 鎖
 
@@ -217,9 +232,9 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 
 | 頁面 | 內容 |
 | --- | --- |
-| 總覽 `/admin` | 近 24 小時請求數、成功率、可用帳號數、借出中、啟用中的金鑰；每個帳號一張卡：五小時與每週剩餘額度條（依門檻變色）與重置時間、狀態（閒置、使用中、借出中與任務名、冷卻到何時、已停用、還原中）、近 24 小時請求、成功、失敗與成功率；各帳號每小時請求數的堆疊長條圖（SVG，滑鼠移上去看各帳號）；借出中清單；今天各金鑰用量 |
+| 總覽 `/admin` | （每個帳號名稱旁標供應商 agy／claude）近 24 小時請求數、成功率、可用帳號數、借出中、啟用中的金鑰；每個帳號一張卡：五小時與每週剩餘額度條（依門檻變色）與重置時間、狀態（閒置、使用中、借出中與任務名、冷卻到何時、已停用、還原中）、近 24 小時請求、成功、失敗與成功率；各帳號每小時請求數的堆疊長條圖（SVG，滑鼠移上去看各帳號）；借出中清單；今天各金鑰用量 |
 | 金鑰 `/admin/keys` | 發金鑰（名稱 1～60 字、類別、備註 0～200 字）、改名稱與備註、停用／啟用、刪除（按「刪除」後要再按「確定刪除」） |
-| 帳號與門檻 `/admin/accounts` | 停用／啟用帳號、改五小時與每週門檻 |
+| 帳號與門檻 `/admin/accounts` | 每個帳號名稱旁標供應商；停用／啟用帳號、改五小時與每週門檻 |
 | 請求紀錄 `/admin/requests` | 最近 200 筆，提示與回應用 `<details>` 收合；金鑰有備註時滑鼠移到名稱上看得到 |
 | 借出紀錄 `/admin/leases` | 最近 200 筆借出與歸還結果（正常歸還、回報失敗、逾時收回、鎖遺失） |
 

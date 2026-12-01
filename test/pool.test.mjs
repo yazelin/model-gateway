@@ -857,7 +857,7 @@ test('keepOneForChat：a 五小時不足被排除、b 閒置：借 b 被拒（bu
 
 test('keepOneForChat：a、b 都可用：借得到；再借第二個被拒，retryAt＝第一張借據到期', async () => {
   const t0 = Date.now();
-  const s = setup({ extra: { keepOneForChat: true } });
+  const s = setup({ usage: { a: usageText(80, 60, t0 + 3600e3, t0 + 86400e3), b: usageText(80, 60, t0 + 3600e3, t0 + 86400e3) }, extra: { keepOneForChat: true } });
   const pool = await createPool({ config: s.config, db: s.db, provider });
   const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10, waitSec: 0 });
   try {
@@ -873,7 +873,8 @@ test('keepOneForChat：a、b 都可用：借得到；再借第二個被拒，ret
 });
 
 test('keepOneForChat：另一個帳號正在代跑短呼叫（只被鎖住）仍算可用，借得到', async () => {
-  const s = setup({ mode: { a: 'sleep' }, extra: { keepOneForChat: true } });
+  const t0 = Date.now();
+  const s = setup({ usage: { a: usageText(80, 60, t0 + 3600e3, t0 + 86400e3), b: usageText(80, 60, t0 + 3600e3, t0 + 86400e3) }, mode: { a: 'sleep' }, extra: { keepOneForChat: true } });
   const pool = await createPool({ config: s.config, db: s.db, provider });
   const chat = withEnv({ FAKE_AGY_SLEEP: '1' }, () => pool.withAccount({ keyClass: 'normal', task: 't', run: runner([]) }));
   await sleep(300);
@@ -1176,13 +1177,15 @@ test('claude 帳號撞額度：用 claude 的 fetchUsage 重讀並冷卻，下�
 
 test('keepOneForChat 只看同一個 provider：a 冷卻不影響借 d；c 冷卻時借 d 被拒；claude 帳號不算 agy 的備用', async () => {
   {
-    const s = setupMixed({ extra: { keepOneForChat: true } });
+    const s = setupMixed({ usage: { c: claudeUsage(0, 0), d: claudeUsage(0, 0) }, extra: { keepOneForChat: true } });
     s.db.cooldowns.set('a', Date.now() + 3600e3);
     const pool = await createPool({ config: s.config, db: s.db, providers });
     try {
+      await logged(s, () => pool.usage('c')); // c 的額度先進快取（它不允許 opus，借 d 時不會被查）
+      const before = usedC(s).length;
       const l = await logged(s, () => pool.lease({ provider: 'claude', model: 'opus', task: '修理', minutes: 10, waitSec: 0 }));
       assert.equal(l.account, 'd', 'c 還能代跑，a 的狀態不擋');
-      assert.equal(usedC(s).length, 0, '判斷備用時不為 c 跑任何指令（只讀快取）');
+      assert.equal(usedC(s).length, before, '判斷備用時不為 c 跑任何指令（只讀快取）');
       pool.returnLease(l.leaseId, { ok: true });
     } finally { pool.close(); }
   }
@@ -1201,6 +1204,20 @@ test('keepOneForChat 只看同一個 provider：a 冷卻不影響借 d；c 冷�
       assert.equal(la.why, 'keep_for_chat');
     } finally { pool.close(); }
   }
+});
+
+test('keepOneForChat：同供應商的帳號沒有快取額度＝不知道，不算備用；也不為它查額度', async () => {
+  const s = setupMixed({ usage: { c: claudeUsage(0, 0), d: claudeUsage(0, 0) }, extra: { keepOneForChat: true } });
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    // c 不允許 opus、沒被查過，快取是空的
+    const l = await logged(s, () => pool.lease({ provider: 'claude', model: 'opus', task: '修理', minutes: 10, waitSec: 0 }));
+    assert.equal(l.leaseId, undefined);
+    assert.equal(l.reason, 'busy');
+    assert.equal(l.why, 'keep_for_chat', 'c 額度未知，借 d 不安全');
+    assert.equal(usedC(s).length, 0, '沒有為了知道 c 的額度而查它');
+    assert.equal(s.db.leases.open().length, 0);
+  } finally { pool.close(); }
 });
 
 test('MCP 狀態檔只對 agy 帳號：claude 帳號啟動不還原、lease 不跳過', async () => {

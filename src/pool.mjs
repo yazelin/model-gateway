@@ -209,7 +209,9 @@ export async function createPool({ config, db, providers, provider, now = Date.n
     for (const n of names) {
       const blocks = exclusions(n, { usage: usageMap, cooldowns, thresholds: thresholds(), priority: true, now: t });
       if (leaseEnd.has(n)) blocks.push({ kind: 'leased', until: leaseEnd.get(n) });
-      if (!blocks.length) out.set(n, 0);
+      // 沒有快取額度、也沒有別的排除原因＝不知道，不算能代跑（也不為了知道而去查）
+      if (!blocks.length && !usageMap[n]) out.set(n, null);
+      else if (!blocks.length) out.set(n, 0);
       else out.set(n, blocks.every((b) => b.until) ? Math.max(...blocks.map((b) => b.until)) : null);
     }
     return out;

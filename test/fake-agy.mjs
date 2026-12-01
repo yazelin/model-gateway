@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 假的 agy：行為由環境變數控制，測試專用，不連任何網路。
 //   FAKE_AGY_USAGE   -p /usage 時印出的文字
-//   FAKE_AGY_MODE    ok（預設）｜badjson｜quota｜error｜sleep
+//   FAKE_AGY_MODE    ok（預設）｜badjson｜quota｜error｜sleep｜badmodel｜badmodeljson
 //   FAKE_AGY_RESPONSE ok 模式回的 response 字串
 //   FAKE_AGY_SLEEP   sleep 模式睡幾秒
 //   FAKE_AGY_LOG     每次呼叫把 argv 以 JSON 一行附加到此檔
@@ -66,6 +66,14 @@ if (mode === 'escape') {
   setTimeout(() => { conc(-1); process.exit(0); }, Number(env.FAKE_AGY_SLEEP || 5) * 1000);
 } else if (mode === 'quota') {
   process.stderr.write('Error: RESOURCE_EXHAUSTED: quota exceeded\n');
+  conc(-1); process.exit(1);
+} else if (mode === 'badmodel' || mode === 'badmodeljson') {
+  // 模型名稱失效（供應商下架）：agy 的實際訊息。badmodel 寫 stderr，badmodeljson 只寫在 stdout JSON 的 error 欄位
+  const mi = args.indexOf('--model');
+  const name = mi >= 0 ? args[mi + 1] : '';
+  const msg = `error: invalid model selection (--model "${name}") : model ${name} is not recognized as a known model`;
+  if (mode === 'badmodel') process.stderr.write(msg + '\n');
+  else process.stdout.write(JSON.stringify({ error: msg }));
   conc(-1); process.exit(1);
 } else if (mode === 'error') {
   process.stderr.write('connection reset\n');

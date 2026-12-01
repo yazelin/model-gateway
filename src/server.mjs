@@ -5,12 +5,13 @@ import { openDb } from './db.mjs';
 import { createPool } from './pool.mjs';
 import { createApi } from './api.mjs';
 import * as agy from './providers/agy.mjs';
+import * as claude from './providers/claude.mjs';
 
 const config = loadConfig();
 const db = openDb(config.dataDir, { retentionDays: config.retentionDays });
-const provider = { ...agy };
-const pool = await createPool({ config, db, provider, autoSweep: false, autoRefresh: true });
-const api = createApi({ config, db, pool, provider });
+const providers = { agy: { ...agy }, claude: { ...claude, bin: config.claudeBin } };
+const pool = await createPool({ config, db, providers, autoSweep: false, autoRefresh: true });
+const api = createApi({ config, db, pool, providers });
 
 db.requests.purge();
 db.sessions.purge();

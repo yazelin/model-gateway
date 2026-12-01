@@ -187,3 +187,41 @@ test('fetchUsage：參數、設定資料夾、解析', async () => {
   assert.equal(await fetchUsage({ bin, home: bad, now: NOW }), undefined);
   assert.equal(await fetchUsage({ bin: 'false', home, now: NOW }), undefined);
 });
+
+test('parseClaudeUsage：已用超過 100% 時剩餘夾在 0', () => {
+  const r = parseClaudeUsage('Current session: 104% used\nCurrent week (all models): 100.5% used', NOW);
+  assert.equal(r.five, 0);
+  assert.equal(r.week, 0);
+});
+
+test('chat：bad_output 帶 detail bad_output（無 schema 的壞 JSON、有 schema 解析不了都是）', async () => {
+  const home = tmp();
+  fs.writeFileSync(path.join(home, 'fake-mode'), 'badjson');
+  const j = await chat({ bin, home, model: 'sonnet', prompt: 'p' });
+  assert.equal(j.reason, 'bad_output');
+  assert.equal(j.detail, 'bad_output');
+  await withEnv({ FAKE_CLAUDE_STRUCTURED: 'null', FAKE_CLAUDE_RESPONSE: 'plain words' }, async () => {
+    const r = await chat({ bin, home: tmp(), model: 'sonnet', prompt: 'p', schema: '{}' });
+    assert.equal(r.reason, 'bad_output');
+    assert.equal(r.detail, 'bad_output');
+  });
+});
+
+test('chat 與 fetchUsage：子程序環境拿掉 ANTHROPIC_API_KEY、ANTHROPIC_AUTH_TOKEN、CLAUDE_CODE_OAUTH_TOKEN，只留 CLAUDE_CONFIG_DIR', async () => {
+  const dir = tmp(), home = tmp();
+  const out = path.join(dir, 'env.txt');
+  const envBin = path.join(dir, 'env-claude');
+  // 假 claude：把看得到的環境變數名稱附加到 out，再印一行合法輸出
+  fs.writeFileSync(envBin, `#!/bin/sh\nenv >> "${out}"\necho '{"type":"result","is_error":false,"result":"ok"}'\n`, { mode: 0o755 });
+  const vars = { ANTHROPIC_API_KEY: 'k1', ANTHROPIC_AUTH_TOKEN: 'k2', CLAUDE_CODE_OAUTH_TOKEN: 'k3', KEEP_ME: 'yes' };
+  await withEnv(vars, async () => {
+    const r = await chat({ bin: envBin, home, model: 'sonnet', prompt: 'p' });
+    assert.equal(r.ok, true);
+    await fetchUsage({ bin: envBin, home });
+  });
+  const lines = fs.readFileSync(out, 'utf8').split('\n');
+  const names = lines.map((l) => l.split('=')[0]);
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']) assert.ok(!names.includes(k), k);
+  assert.equal(lines.filter((l) => l === `CLAUDE_CONFIG_DIR=${home}`).length, 2, '兩次呼叫都帶設定資料夾');
+  assert.equal(lines.filter((l) => l === 'KEEP_ME=yes').length, 2, '其他環境變數照常傳');
+});

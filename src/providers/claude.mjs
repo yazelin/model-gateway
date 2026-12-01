@@ -68,7 +68,7 @@ export function parseClaudeUsage(text, now = Date.now()) {
     week ??= WEEK.exec(line) ?? undefined;
   }
   if (!session && !week) return undefined;
-  const left = (m) => 100 - Number(m[1]);
+  const left = (m) => Math.max(0, 100 - Number(m[1]));
   const reset = (m) => (m?.[2] ? parseResetTime(m[2], now) : null);
   return {
     five: session ? left(session) : 100,
@@ -87,12 +87,21 @@ export function looksLikeClaudeBadModel(text = '') {
   return /issue with the selected model|not_found_error|model .*(does not exist|not found)|invalid model/i.test(text);
 }
 
+// 子程序環境：只用帳號自己 CLAUDE_CONFIG_DIR 裡的登入。閘道環境裡的金鑰或權杖要拿掉，
+// 不然 claude 會改用它們、不管是哪個帳號。值設成 undefined，spawn 就不會傳這個變數。
+const accountEnv = (home) => ({
+  CLAUDE_CONFIG_DIR: home,
+  ANTHROPIC_API_KEY: undefined,
+  ANTHROPIC_AUTH_TOKEN: undefined,
+  CLAUDE_CODE_OAUTH_TOKEN: undefined,
+});
+
 // 呼叫模型。prompt 走 stdin（不進 argv），設定資料夾用 CLAUDE_CONFIG_DIR 指定，工具全關。
 // 不支援 mcpOff（claude 帳號不關 MCP）。呼叫端必須已持有該帳號的鎖。
 // 回傳的 detail 只會是固定代碼；privateDetail／privateText 可能含提示或回應內容，只准進私人請求紀錄。
 export async function chat({ bin = 'claude', home, model, prompt, schema, timeoutSec = 180, timeoutMs, signal, graceMs, killMs }) {
   const args = ['-p', '--model', model, '--output-format', 'json', ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence'];
-  const r = await runAgy({ bin, args, input: prompt, env: { CLAUDE_CONFIG_DIR: home }, timeoutMs: timeoutMs ?? (timeoutSec + 60) * 1000, graceMs, killMs, signal });
+  const r = await runAgy({ bin, args, input: prompt, env: accountEnv(home), timeoutMs: timeoutMs ?? (timeoutSec + 60) * 1000, graceMs, killMs, signal });
   const priv = r.stderr.slice(0, 300);
   if (r.aborted) return { ok: false, reason: 'aborted', detail: 'aborted' };
   if (r.spawnError) return { ok: false, reason: 'error', detail: 'spawn_error', privateDetail: priv };
@@ -108,16 +117,16 @@ export async function chat({ bin = 'claude', home, model, prompt, schema, timeou
     if (looksLikeClaudeQuota(all)) return { ok: false, reason: 'quota', detail: 'quota', privateDetail };
     return { ok: false, reason: 'error', detail: `exit:${r.code}`, privateDetail };
   }
-  if (!isObj) return { ok: false, reason: 'bad_output', privateText: r.stdout };
+  if (!isObj) return { ok: false, reason: 'bad_output', detail: 'bad_output', privateText: r.stdout };
   const text = typeof j.result === 'string' ? j.result : j.result == null ? '' : JSON.stringify(j.result);
   if (!schema) return { ok: true, text, ...(r.truncated ? { truncated: true } : {}) };
   if (j.structured_output != null) return { ok: true, text, json: j.structured_output };
   const parsed = parseLooseJson(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
   if (parsed.ok) return { ok: true, text, json: parsed.value };
-  return { ok: false, reason: 'bad_output', privateText: text };
+  return { ok: false, reason: 'bad_output', detail: 'bad_output', privateText: text };
 }
 
 export async function fetchUsage({ bin = 'claude', home, timeoutMs = 20000, now = Date.now() }) {
-  const r = await runAgy({ bin, args: ['-p', '/usage', '--output-format', 'text', '--no-session-persistence'], env: { CLAUDE_CONFIG_DIR: home }, timeoutMs });
+  const r = await runAgy({ bin, args: ['-p', '/usage', '--output-format', 'text', '--no-session-persistence'], env: accountEnv(home), timeoutMs });
   return r.code === 0 ? parseClaudeUsage(r.stdout, now) : undefined;
 }

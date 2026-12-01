@@ -80,6 +80,8 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
     const failDetail = r.reason === 'all_failed' && Array.isArray(r.attempts) ? JSON.stringify(r.attempts) : null;
     log({ ...base, account: r.account, ok: 0, reason: r.reason, response: r.privateText ?? r.privateDetail ?? failDetail ?? r.detail ?? null });
     if (r.reason === 'bad_output') return send(res, 200, { ok: false, reason: 'bad_output' });
+    // 模型名稱失效：呼叫端帶的 model 不對（例如被下架），換帳號也一樣，回 400 讓呼叫端知道要改名稱
+    if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     if (r.reason === 'all_failed') return send(res, 502, { ok: false, reason: 'all_failed' });
     return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });

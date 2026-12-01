@@ -155,7 +155,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 借出整個帳號給呼叫端自己用（例如呼叫端要直接跑互動式 CLI）：
 
 ```
-POST /v1/lease        { "task": "標籤", "minutes": 30, "waitSec": 60, "where": "借去哪裡", "provider": "agy", "model": "...", "strict": false }
+POST /v1/lease        { "task": "標籤", "minutes": 30, "waitSec": 60, "where": "借去哪裡", "provider": "agy", "model": "...", "strict": false, "prefer": ["帳號名"] }
 -> 200 { "leaseId": 17, "account": "a", "provider": "agy", "homes": { "caller-1": "/path/on/caller" } }
 
 POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
@@ -168,6 +168,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 - 借不到時與 chat 相同：429 `reserve`／`unavailable`／`busy`，500 `lock_error`／`internal`。`busy` 一樣帶 `retryAt`：有帳號借出時是最早的借據到期時間，否則是 60 秒後。
 - `homes` 是這個帳號整份 `callerHomes` 對照，呼叫端自己挑要用的路徑。
 - `provider`（`agy` 或 `claude`，預設 `agy`，其他值回 400 `bad_request`）決定借哪一種帳號；回應的 `provider` 是借到的帳號的供應商。
+- `prefer`（選填）：帳號名稱陣列，最多 10 個非空字串，其他格式回 400 `bad_request`。在「本來就借得到」的帳號（同供應商、model 允許、門檻與 `strict` 規則不變、沒被借出、沒冷卻）之中，`prefer` 裡的先試，照給的順序，之後才是一般排序（週額度最早重置的先等）。`prefer` 不會讓借不到的帳號變成借得到（冷卻中、五小時低於 `min5h` 且 `strict`、已借出、model 不允許的都照舊排除，改借別的帳號）；不認得的名字直接忽略。
 - `model` 選填：帶了就只借允許該模型的帳號；模型在封鎖清單內，或沒有任何該供應商的帳號允許它，回 400 `bad_model`。沒帶就不看模型。借出後借用者拿到 HOME 自己跑 CLI，撞到模型名稱失效要自己辨認（agy 是 `invalid model selection`／`not recognized as a known model` 訊息）。
 - `strict` 只有 `true` 才算：開了以後，帳號全被排除（例如週額度低於保留線）時即使是 `priority` 金鑰也不硬借，回 429 `unavailable`；沒開的 `priority` 金鑰維持原本「照順序硬用」。
 - 閘道重開（或當掉後再起來）時，還沒過期（借出時間＋`minutes`＋5 分鐘還在未來）的借據會重新拿鎖並握到歸還或到期，跟原本一樣可以歸還；重新拿到鎖之前這個帳號不會交給別人。接回的借據不還原 MCP（借用者可能正在用），留給歸還後下一次 chat 開頭還原；還有 MCP 狀態檔沒還原的帳號不會被借出。已經過期、或等不到鎖的借據標成 `restart`。

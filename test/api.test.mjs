@@ -461,6 +461,35 @@ test('lease：strict 只有 true 才算', async () => {
   await s.stop();
 });
 
+test('lease：prefer 要是最多 10 個非空字串的陣列，其他都 400', async () => {
+  const s = await boot({ claudeNames: ['c'], names: [], usage: { c: claudeUsage(0, 0) } });
+  const bads = ['c', 5, {}, [1], [''], ['  '], [null], ['c', ['d']], Array.from({ length: 11 }, (_, i) => 'x' + i)];
+  for (const prefer of bads) {
+    const r = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', prefer, waitSec: 0 });
+    assert.equal(r.status, 400, JSON.stringify(prefer));
+    assert.equal(r.json.reason, 'bad_request');
+  }
+  assert.equal(s.db.leases.open().length, 0, '壞的 prefer 不會借出');
+  const ok = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', prefer: Array.from({ length: 10 }, (_, i) => 'x' + i), waitSec: 0 });
+  assert.equal(ok.status, 200, '10 個、不認得的名字照常借');
+  await s.stop();
+});
+
+test('lease：prefer 讓指定帳號先借；不帶 prefer 照一般排序；null 當沒給', async () => {
+  const resets = (d) => `Current session: 0% used\nCurrent week (all models): 10% used \u00b7 resets Dec ${d}, 1pm (Asia/Taipei)\n`;
+  const s = await boot({ claudeNames: ['c', 'd'], names: [], usage: { c: resets(28), d: resets(20) } });
+  const plain = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', waitSec: 0 });
+  assert.equal(plain.json.account, 'd');
+  await post(s, `/v1/lease/${plain.json.leaseId}/return`, { ok: true });
+  const nul = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', prefer: null, waitSec: 0 });
+  assert.equal(nul.json.account, 'd');
+  await post(s, `/v1/lease/${nul.json.leaseId}/return`, { ok: true });
+  const pref = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', prefer: ['c'], waitSec: 0 });
+  assert.equal(pref.status, 200, pref.text);
+  assert.equal(pref.json.account, 'c');
+  await s.stop();
+});
+
 test('/v1/accounts 帶 provider、不含 label 與 home', async () => {
   const s = await boot({ names: ['a'], claudeNames: ['c'] });
   s.accounts[0].label = 'SECRET-LABEL';

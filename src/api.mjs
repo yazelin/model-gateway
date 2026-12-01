@@ -109,7 +109,10 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
       log({ key_id: id.id, task, provider: prov, kind: 'lease', ok: 0, reason: 'bad_model' });
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
-    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true });
+    // prefer：帳號名稱清單（最多 10 個非空字串）；只調順序，不認得的名字由 pool 忽略
+    const prefer = body.prefer === undefined || body.prefer === null ? [] : body.prefer;
+    if (!Array.isArray(prefer) || prefer.length > 10 || prefer.some((n) => typeof n !== 'string' || !n.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true, prefer });
     const base = { key_id: id.id, task, provider: prov, kind: 'lease', account: r.account };
     if (r.reason === 'aborted') { log({ ...base, ok: 0, reason: 'aborted' }); return; }
     if (r.leaseId !== undefined) {

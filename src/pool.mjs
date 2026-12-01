@@ -11,7 +11,7 @@ const LEASE_GRACE_MS = 5 * 60 * 1000; // 借出超過 minutes＋5 分鐘就收�
 const QUOTA_FALLBACK_MS = 3600 * 1000; // 撞額度但查不到重置時間：冷卻 1 小時
 const SWEEP_EVERY_MS = 60 * 1000;
 const REFRESH_EVERY_MS = 2 * 60 * 1000; // 背景更新閒置帳號額度的間隔
-const RETRY_REASONS = new Set(['error', 'quota']); // 只有這兩種換帳號
+const RETRY_REASONS = new Set(['error', 'quota']); // 只有這兩種換帳號（bad_model、bad_output 每個帳號結果都一樣，不換）
 
 const fail = (code, name) => Object.assign(new Error(`${code}：帳號 ${name}`), { code, account: name });
 

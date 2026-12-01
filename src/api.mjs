@@ -2,6 +2,7 @@
 // 公開回應不含 privateDetail／privateText、任何路徑或 home；console 只印單行且不含提示與金鑰。
 import http from 'node:http';
 import { createAdmin } from './admin.mjs';
+import { isBlocked, providerOf } from './models.mjs';
 
 const MAX_BODY = 1024 * 1024; // 請求本體上限 1 MB
 const DEFAULT_WAIT = 60;
@@ -13,8 +14,10 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const clamp = (v, lo, hi, def) => { const n = num(v); return n === null ? def : Math.min(hi, Math.max(lo, n)); };
 const str = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : null);
 
-export function createApi({ config, db, pool, provider, now = Date.now }) {
-  const bin = provider?.bin;
+// providers：{ agy, claude }，每個帶自己的 bin；只給 provider 時當成 { agy: provider }。
+export function createApi({ config, db, pool, providers, provider, now = Date.now }) {
+  const provs = providers ?? { agy: provider };
+  const blockedExtra = config.blockedModels ?? [];
   const admin = createAdmin({ config, db, pool, now });
 
   function send(res, status, obj) {
@@ -59,18 +62,24 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
 
   async function chat(req, res, id, body, signal) {
     const { prompt, model } = body;
-    if (typeof prompt !== 'string' || !prompt || typeof model !== 'string' || !model) return send(res, 400, { ok: false, reason: 'bad_request' });
+    if (typeof prompt !== 'string' || !prompt || typeof model !== 'string' || !model.trim()) return send(res, 400, { ok: false, reason: 'bad_request' });
     const task = str(body.task) ?? 'chat';
+    // 封鎖的模型（含 fable 各種寫法）在決定供應商之前就擋掉：記一筆，不碰帳號池
+    if (isBlocked(model, blockedExtra)) {
+      log({ key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt });
+      return send(res, 400, { ok: false, reason: 'bad_model' });
+    }
+    const prov = providerOf(model);
     const timeoutSec = clamp(body.timeoutSec, 1, MAX_TIMEOUT, DEFAULT_TIMEOUT);
     const waitSec = clamp(body.waitSec, 0, MAX_WAIT, DEFAULT_WAIT);
     const schema = body.schema == null ? undefined : typeof body.schema === 'string' ? body.schema : JSON.stringify(body.schema);
     const t0 = now();
     const r = await pool.withAccount({
-      keyClass: id.class, task, waitSec, signal,
-      run: (acc) => provider.chat({ bin, home: acc.home, model, prompt, schema, timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }),
+      keyClass: id.class, task, waitSec, signal, provider: prov, model,
+      run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }); },
     });
     const ms = now() - t0;
-    const base = { key_id: id.id, task, provider: 'agy', kind: 'chat', ms, prompt };
+    const base = { key_id: id.id, task, provider: prov, kind: 'chat', ms, prompt };
     if (r.reason === 'aborted') { log({ ...base, account: r.account, ok: 0, reason: 'aborted' }); return; }
     if (r.ok) {
       log({ ...base, account: r.account, ok: 1, response: r.text });
@@ -92,15 +101,24 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
     const minutes = clamp(body.minutes, 1, 24 * 60, 30);
     const waitSec = clamp(body.waitSec, 0, MAX_WAIT, DEFAULT_WAIT);
     const where = str(body.where);
-    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal });
-    const base = { key_id: id.id, task, kind: 'lease', account: r.account };
+    const prov = body.provider === undefined || body.provider === null ? 'agy' : body.provider;
+    if (!['agy', 'claude'].includes(prov)) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const model = body.model === undefined || body.model === null ? undefined : body.model;
+    if (model !== undefined && (typeof model !== 'string' || !model.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
+    if (model !== undefined && isBlocked(model, blockedExtra)) {
+      log({ key_id: id.id, task, provider: prov, kind: 'lease', ok: 0, reason: 'bad_model' });
+      return send(res, 400, { ok: false, reason: 'bad_model' });
+    }
+    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true });
+    const base = { key_id: id.id, task, provider: prov, kind: 'lease', account: r.account };
     if (r.reason === 'aborted') { log({ ...base, ok: 0, reason: 'aborted' }); return; }
     if (r.leaseId !== undefined) {
       if (signal.aborted) { pool.returnLease(r.leaseId, { ok: false }); log({ ...base, ok: 0, reason: 'aborted' }); return; }
       log({ ...base, ok: 1 });
-      return send(res, 200, { leaseId: r.leaseId, account: r.account, homes: r.homes });
+      return send(res, 200, { leaseId: r.leaseId, account: r.account, provider: prov, homes: r.homes });
     }
     log({ ...base, ok: 0, reason: r.reason });
+    if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
   }
@@ -123,6 +141,7 @@ export function createApi({ config, db, pool, provider, now = Date.now }) {
     const t = now();
     send(res, 200, st.map((s) => ({
       name: s.name,
+      provider: s.provider,
       enabled: s.enabled,
       five: s.usage?.five ?? null,
       week: s.usage?.week ?? null,

@@ -9,9 +9,13 @@ import { openDb } from '../src/db.mjs';
 import { createPool } from '../src/pool.mjs';
 import { createApi } from '../src/api.mjs';
 import * as agy from '../src/providers/agy.mjs';
+import * as claude from '../src/providers/claude.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs');
 const provider = { ...agy, bin };
+const claudeBin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-claude.mjs');
+const providers = { agy: provider, claude: { ...claude, bin: claudeBin } };
+const claudeUsage = (fiveUsed, weekUsed) => `Current session: ${fiveUsed}% used\nCurrent week (all models): ${weekUsed}% used\n`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const usageText = (five, week, fiveReset, weekReset) => [
@@ -20,22 +24,23 @@ const usageText = (five, week, fiveReset, weekReset) => [
 ].join('\n');
 
 // 暫存環境＋隨機埠的伺服器；回傳 call(path, {method, key, body}) 與清理函式
-async function boot({ names = ['a'], usage = {}, mode = {}, extra = {} } = {}) {
+async function boot({ names = ['a'], claudeNames = [], usage = {}, mode = {}, extra = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-test-'));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
-  const accounts = names.map((name) => {
+  const accounts = [...names, ...claudeNames].map((name) => {
     const home = path.join(root, 'home-' + name);
     fs.mkdirSync(home);
     if (usage[name]) fs.writeFileSync(path.join(home, 'fake-usage.txt'), usage[name]);
     if (mode[name]) fs.writeFileSync(path.join(home, 'fake-mode'), mode[name]);
     fs.writeFileSync(path.join(root, name + '.lock'), '');
-    return { name, provider: 'agy', home, lockFile: path.join(root, name + '.lock'), callerHomes: { caller: '/caller/' + name }, enabled: true, mcpOff: [], mcpStateFile: '/x/secret-state' };
+    const isClaude = claudeNames.includes(name);
+    return { name, provider: isClaude ? 'claude' : 'agy', ...(isClaude ? { models: ['haiku', 'sonnet', 'claude-haiku-*'] } : {}), home, lockFile: path.join(root, name + '.lock'), callerHomes: { caller: '/caller/' + name }, enabled: true, mcpOff: [], mcpStateFile: '/x/secret-state' };
   });
   const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, ...extra };
   const db = openDb(dataDir);
-  const pool = await createPool({ config, db, provider });
-  const api = createApi({ config, db, pool, provider });
+  const pool = await createPool({ config, db, providers });
+  const api = createApi({ config, db, pool, providers });
   await new Promise((r) => api.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${api.server.address().port}`;
   const keys = { priority: db.keys.create('p', 'priority').key, normal: db.keys.create('n', 'normal').key };
@@ -225,7 +230,7 @@ test('accounts 欄位正確且不含 home／lockFile／callerHomes／mcpStateFil
   const r = await s.call('/v1/accounts', { key: s.keys.normal });
   assert.equal(r.status, 200);
   assert.deepEqual(Object.keys(r.json[0]).sort(),
-    ['cooling', 'coolUntil', 'enabled', 'five', 'fiveReset', 'leased', 'leaseTask', 'name', 'usageAgeMin', 'week', 'weekReset'].sort());
+    ['cooling', 'coolUntil', 'enabled', 'five', 'fiveReset', 'leased', 'leaseTask', 'name', 'provider', 'usageAgeMin', 'week', 'weekReset'].sort());
   assert.equal(r.json[0].five, 80);
   assert.equal(r.json[0].week, 60);
   for (const bad of ['home', 'lockFile', 'callerHomes', 'mcpStateFile', s.root, '/caller']) assert.ok(!r.text.includes(bad), bad);
@@ -363,4 +368,114 @@ test('keepOneForChat：借了會沒有帳號能代跑時，lease 回 429 busy �
     assert.equal(r.json.why, 'keep_for_chat');
     assert.equal(typeof r.json.retryAt, 'number');
   } finally { await s.stop(); }
+});
+
+// ── 照 model 分流到 claude 或 agy ──
+const readLog = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+async function withLogs(s, fn) {
+  const agyLog = path.join(s.root, 'agy.log'), claudeLog = path.join(s.root, 'claude.log');
+  const old = { a: process.env.FAKE_AGY_LOG, c: process.env.FAKE_CLAUDE_LOG };
+  process.env.FAKE_AGY_LOG = agyLog; process.env.FAKE_CLAUDE_LOG = claudeLog;
+  try { return await fn({ agy: () => readLog(agyLog), claude: () => readLog(claudeLog) }); } finally {
+    for (const [k, v] of [['FAKE_AGY_LOG', old.a], ['FAKE_CLAUDE_LOG', old.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+}
+const post = (s, p, body, key = s.keys.normal) => s.call(p, { method: 'POST', key, body });
+
+test('chat 封鎖的 model（fable 各種寫法）：400 bad_model、記一筆、不碰任何帳號', async () => {
+  const s = await boot({ claudeNames: ['c'], usage: { c: claudeUsage(0, 0) }, extra: { blockedModels: ['secret-model'] } });
+  await withLogs(s, async (logs) => {
+    let n = 0;
+    for (const model of ['fable', 'FABLE', 'claude-fable-5', 'fable[1m]', ' Fable ', 'secret-model']) {
+      const r = await post(s, '/v1/chat', chatBody({ model }));
+      assert.equal(r.status, 400, model);
+      assert.deepEqual(r.json, { ok: false, reason: 'bad_model' });
+      const rows = s.db.requests.list();
+      assert.equal(rows.length, ++n, model);
+      assert.equal(rows[0].reason, 'bad_model');
+      assert.equal(rows[0].ok, 0);
+    }
+    assert.equal(logs.agy().length, 0);
+    assert.equal(logs.claude().length, 0);
+  });
+  await s.stop();
+});
+
+test('chat 空字串或全空白的 model：400', async () => {
+  const s = await boot({ claudeNames: ['c'] });
+  for (const model of ['', '   ', '\t\n']) assert.equal((await post(s, '/v1/chat', chatBody({ model }))).status, 400, JSON.stringify(model));
+  await s.stop();
+});
+
+test('chat haiku 派 claude 帳號、紀錄 provider 為 claude；一般 model 不會派到 claude 帳號', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  await withLogs(s, async (logs) => {
+    const r = await post(s, '/v1/chat', chatBody({ model: 'haiku' }));
+    assert.equal(r.status, 200, s.text);
+    assert.equal(r.json.account, 'c');
+    assert.equal(s.db.requests.list()[0].provider, 'claude');
+    assert.equal(logs.agy().length, 0);
+    const r2 = await post(s, '/v1/chat', chatBody({ model: 'gemini-x' }));
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json.account, 'a');
+    assert.equal(s.db.requests.list()[0].provider, 'agy');
+    assert.equal(logs.claude().filter((l) => l.args.includes('gemini-x')).length, 0);
+  });
+  await s.stop();
+});
+
+test('lease：封鎖的 model 400 bad_model、provider 不認得 400、沒有帳號允許該 model 400 bad_model', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  const r = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'fable', waitSec: 0 });
+  assert.equal(r.status, 400);
+  assert.equal(r.json.reason, 'bad_model');
+  assert.equal((await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'fable[1m]', waitSec: 0 })).json.reason, 'bad_model');
+  const x = await post(s, '/v1/lease', { task: 't', provider: 'x', waitSec: 0 });
+  assert.equal(x.status, 400);
+  assert.equal(x.json.reason, 'bad_request');
+  assert.equal((await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'opus', waitSec: 0 })).status, 400, 'c 不允許 opus');
+  assert.equal((await post(s, '/v1/lease', { task: 't', model: '  ', waitSec: 0 })).status, 400);
+  assert.equal(s.db.leases.open().length, 0);
+  await s.stop();
+});
+
+test('lease：不帶 provider 借到 agy 帳號；provider claude 借到 claude 帳號；回應帶 provider', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  const l = await post(s, '/v1/lease', { task: 't', waitSec: 0 });
+  assert.equal(l.status, 200);
+  assert.equal(l.json.account, 'a');
+  assert.equal(l.json.provider, 'agy');
+  const l2 = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', waitSec: 0 });
+  assert.equal(l2.status, 200, l2.text);
+  assert.equal(l2.json.account, 'c');
+  assert.equal(l2.json.provider, 'claude');
+  await s.stop();
+});
+
+test('lease：strict 只有 true 才算', async () => {
+  const s = await boot({ claudeNames: ['c'], names: [], usage: { c: claudeUsage(0, 100) } }); // 週剩 0：低於保留線
+  const strict = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', strict: true, waitSec: 0 }, s.keys.priority);
+  assert.equal(strict.status, 429);
+  const str = await post(s, '/v1/lease', { task: 't', provider: 'claude', model: 'sonnet', strict: 'true', waitSec: 0 }, s.keys.priority);
+  assert.equal(str.status, 200, '字串 "true" 不算 strict');
+  await s.stop();
+});
+
+test('/v1/accounts 帶 provider、不含 label 與 home', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'] });
+  s.accounts[0].label = 'SECRET-LABEL';
+  const r = await s.call('/v1/accounts', { key: s.keys.normal });
+  assert.deepEqual(r.json.map((x) => [x.name, x.provider]), [['a', 'agy'], ['c', 'claude']]);
+  for (const bad of ['SECRET-LABEL', 'label', 'home', s.root]) assert.ok(!r.text.includes(bad), bad);
+  await s.stop();
+});
+
+test('沒有 providers 也沒有 provider 時 createApi 仍能建（相容只給 provider）', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-test-'));
+  const db = openDb(root);
+  const config = { accounts: [], thresholds: { min5h: 15, reserveWeek: 20 }, dataDir: root };
+  const pool = await createPool({ config, db, provider });
+  const api = createApi({ config, db, pool, provider });
+  assert.ok(api.server);
+  pool.close();
 });

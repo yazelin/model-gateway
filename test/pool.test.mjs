@@ -1253,3 +1253,47 @@ test('只給 provider 時當成 { agy: provider }；有帳號的供應商沒給�
   assert.equal(r.ok, true);
   pool.close();
 });
+
+// ── lease 的 prefer：可借的帳號裡指定的先試，不讓不能借的變能借 ──
+const resetUsage = (five, week, resets) => `Current session: ${five}% used\nCurrent week (all models): ${week}% used · resets ${resets} (Asia/Taipei)\n`;
+// d 的週額度比 c 早重置：不帶 prefer 會先借 d
+const preferUsage = () => ({ c: resetUsage(0, 10, 'Dec 28, 1pm'), d: resetUsage(0, 10, 'Dec 20, 1pm') });
+const leaseOnce = async (s, extra = {}) => {
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    const l = await pool.lease({ provider: 'claude', model: 'sonnet', task: '修理', waitSec: 0, ...extra });
+    if (l.leaseId) pool.returnLease(l.leaseId, { ok: true });
+    return l;
+  } finally { pool.close(); }
+};
+
+test('lease prefer：c、d 都可借且 d 較早重置，prefer c 借 c；不帶 prefer 借 d', async () => {
+  assert.equal((await leaseOnce(setupMixed({ usage: preferUsage() }))).account, 'd');
+  assert.equal((await leaseOnce(setupMixed({ usage: preferUsage() }), { prefer: ['c'] })).account, 'c');
+});
+
+test('lease prefer：prefer 的 c 冷卻中，或五小時低於 min5h 且 strict，借 d', async () => {
+  const cool = setupMixed({ usage: preferUsage() });
+  cool.db.cooldowns.set('c', Date.now() + 3600e3);
+  assert.equal((await leaseOnce(cool, { prefer: ['c'] })).account, 'd');
+  const low = setupMixed({ usage: { ...preferUsage(), c: resetUsage(95, 10, 'Dec 28, 1pm') } });
+  assert.equal((await leaseOnce(low, { prefer: ['c'], strict: true, keyClass: 'priority' })).account, 'd');
+});
+
+test('lease prefer：c 已借出，借 d', async () => {
+  const s = setupMixed({ usage: preferUsage() });
+  const pool = await createPool({ config: s.config, db: s.db, providers });
+  try {
+    const first = await pool.lease({ provider: 'claude', model: 'sonnet', task: 'x', waitSec: 0, prefer: ['c'] });
+    assert.equal(first.account, 'c');
+    const second = await pool.lease({ provider: 'claude', model: 'sonnet', task: 'y', waitSec: 0, prefer: ['c'] });
+    assert.equal(second.account, 'd');
+    pool.returnLease(first.leaseId, { ok: true });
+    pool.returnLease(second.leaseId, { ok: true });
+  } finally { pool.close(); }
+});
+
+test('lease prefer：opus 只有 d 允許，prefer c 也只考慮 d；prefer d 同樣借 d', async () => {
+  assert.equal((await leaseOnce(setupMixed({ usage: preferUsage() }), { model: 'opus', prefer: ['c'] })).account, 'd');
+  assert.equal((await leaseOnce(setupMixed({ usage: preferUsage() }), { model: 'opus', prefer: ['d'] })).account, 'd');
+});

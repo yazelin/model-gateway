@@ -188,14 +188,14 @@ export async function createPool({ config, db, providers, provider, now = Date.n
 
   // 候選＝同一個 provider、且（沒給 model 或帳號允許這個 model）。設定上一個候選都沒有回 bad_model，
   // 這一步在看啟用、冷卻、額度之前；不符合的帳號連額度都不查。fallback 照傳給 pickOrder。
-  async function order(keyClass, { provider: prov = 'agy', model, fallback = true } = {}) {
+  async function order(keyClass, { provider: prov = 'agy', model, fallback = true, prefer = [] } = {}) {
     const cands = config.accounts.filter((a) => provOf(a) === prov && (model === undefined || model === null || allows(a, model)));
     if (!cands.length) return { order: [], reason: 'bad_model' };
     const accounts = cands.map((a) => ({ name: a.name, enabled: enabledOf(a) }));
     const names = accounts.filter((a) => a.enabled).map((a) => a.name);
     const seen = await snapshot(names);
     const busy = new Set(names.filter(isBusy));
-    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback });
+    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback, prefer });
     return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)) };
   }
 
@@ -350,8 +350,9 @@ export async function createPool({ config, db, providers, provider, now = Date.n
 
   // 借帳號：拿鎖並一直握著，直到歸還、收回、鎖遺失或關閉。拿不到任何一把回 reason:'busy'。
   // provider 沒給就是 agy（現有的借用者不變）；strict:true 時 priority 全被排除也不硬借（回 unavailable）。
-  async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, strict = false } = {}) {
-    const o = await order(keyClass, { provider: prov, model, fallback: !strict });
+  // prefer：帳號名稱清單，可借的帳號裡這些先試（排序在 pickOrder 做，不會讓不能借的帳號變能借）。
+  async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, strict = false, prefer = [] } = {}) {
+    const o = await order(keyClass, { provider: prov, model, fallback: !strict, prefer });
     if (o.reason) return passReason(o);
     // agy 帳號還有 MCP 狀態檔（上次關掉的 MCP 還沒開回來）就不借：借用者拿到的會是少了 MCP 的帳號；等 chat 開頭還原完再借
     let names = o.order.filter((n) => { const a = byName.get(n); return !isAgy(a) || !fs.existsSync(ctxOf(a).mcpStateFile); });

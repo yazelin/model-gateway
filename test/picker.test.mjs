@@ -179,3 +179,42 @@ test('fallback:false：priority 全被排除時不硬用，回 unavailable 與 r
   // normal 不受 fallback 影響
   assert.deepEqual(pickOrder({ ...p, keyClass: 'normal', fallback: false }), pickOrder({ ...p, keyClass: 'normal' }));
 });
+
+// ── prefer：可用的帳號裡，prefer 的先試（照給的順序），再照一般排序；不會讓被排除的帳號變可用 ──
+const pu = { A: u(80, 50, '12-03'), B: u(80, 50, '12-05'), C: u(80, 50, '12-07') };
+
+test('prefer：可用帳號裡 prefer 的排最前，其餘照一般排序', () => {
+  const r = pickOrder({ ...base, accounts: acc('A', 'B', 'C'), usage: pu, prefer: ['C'] });
+  assert.deepEqual(r.order, ['C', 'A', 'B']);
+});
+
+test('prefer：多個名字照給的順序；沒給 prefer 照舊', () => {
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A', 'B', 'C'), usage: pu, prefer: ['C', 'B'] }).order, ['C', 'B', 'A']);
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A', 'B', 'C'), usage: pu }).order, ['A', 'B', 'C']);
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A', 'B', 'C'), usage: pu, prefer: [] }).order, ['A', 'B', 'C']);
+});
+
+test('prefer：不認得的名字與重複的名字被忽略', () => {
+  const r = pickOrder({ ...base, accounts: acc('A', 'B', 'C'), usage: pu, prefer: ['ZZ', 'C', 'C'] });
+  assert.deepEqual(r.order, ['C', 'A', 'B']);
+});
+
+test('prefer：被排除的帳號（冷卻、五小時不足、停用）不會因為 prefer 變可用', () => {
+  const cool = pickOrder({ ...base, accounts: acc('A', 'C'), usage: pu, cooldowns: { C: now + 60000 }, prefer: ['C'] });
+  assert.deepEqual(cool.order, ['A']);
+  const five = pickOrder({ ...base, accounts: acc('A', 'C'), usage: { ...pu, C: u(5, 50, '12-07') }, prefer: ['C'] });
+  assert.deepEqual(five.order, ['A']);
+  const off = pickOrder({ ...base, accounts: [{ name: 'A', enabled: true }, { name: 'C', enabled: false }], usage: pu, prefer: ['C'] });
+  assert.deepEqual(off.order, ['A']);
+});
+
+test('prefer：prefer 的帳號忙時仍排在最後', () => {
+  const r = pickOrder({ ...base, busy: new Set(['C']), accounts: acc('A', 'B', 'C'), usage: pu, prefer: ['C'] });
+  assert.deepEqual(r.order, ['A', 'B', 'C']);
+});
+
+test('prefer：全被排除、priority 照用時順序不受 prefer 影響', () => {
+  const usage = { A: u(5, 50, '12-03'), C: u(5, 50, '12-07') };
+  const r = pickOrder({ ...base, keyClass: 'priority', accounts: acc('A', 'C'), usage, prefer: ['C'] });
+  assert.deepEqual(r.order, ['A', 'C']);
+});

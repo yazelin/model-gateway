@@ -40,7 +40,7 @@ export function exclusions(n, {
 
 export function pickOrder({
   accounts, usage = {}, cooldowns = {}, busy = new Set(), keyClass = 'normal',
-  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true,
+  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true, prefer = [],
 }) {
   const min5h = thresholds.min5h ?? 15;
   const reserveWeek = thresholds.reserveWeek ?? 20;
@@ -84,7 +84,12 @@ export function pickOrder({
     return false;
   });
 
-  if (usable.length) return { order: busyLast(usable.sort(sorter)) };
+  if (usable.length) {
+    // prefer：只在已經可用的帳號裡調順序（不認得、被排除的名字自然落空），照給的順序排最前，其餘照一般排序；忙的仍在最後
+    const sorted = usable.sort(sorter);
+    const first = [...new Set(prefer)].filter((n) => sorted.includes(n));
+    return { order: busyLast([...first, ...sorted.filter((n) => !first.includes(n))]) };
+  }
   if (priority && fallback) {
     // 全被排除仍照用（fallback:false 時不照用，跟 normal 一樣回 unavailable）：冷卻中的放最後，各組內維持原排序、忙的在後
     const sorted = [...names].sort(sorter);

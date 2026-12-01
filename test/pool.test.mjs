@@ -325,6 +325,17 @@ test('程序錯誤換帳號、每帳號最多一次；全部失敗回 all_failed
   pool.close();
 });
 
+test('bad_model 不換帳號：每個帳號都會得到同樣結果，只試一個', async () => {
+  const s = setup({ mode: { a: 'badmodel', b: 'badmodel' } });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const calls = [];
+  const r = await pool.withAccount({ keyClass: 'normal', task: 't', run: runner(calls) });
+  assert.equal(calls.length, 1);
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'bad_model');
+  pool.close();
+});
+
 test('bad_output 不換帳號、原樣回傳', async () => {
   const s = setup({ mode: { a: 'badjson' } });
   const pool = await createPool({ config: s.config, db: s.db, provider });

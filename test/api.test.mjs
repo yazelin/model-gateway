@@ -128,6 +128,9 @@ test('全部帳號失敗回 502 all_failed，不含私有欄位與路徑', async
   assert.equal(r.status, 502);
   assert.deepEqual(r.json, { ok: false, reason: 'all_failed' });
   assert.ok(!r.text.includes('privateDetail') && !r.text.includes(s.root));
+  // 私有紀錄要寫下每個帳號失敗在哪裡（之前是空的，查不出原因）
+  const resp = s.db.requests.list()[0].response;
+  assert.ok(resp && resp.includes('"account":"a"') && resp.includes('"reason":"error"'), String(resp));
   await s.stop();
 });
 

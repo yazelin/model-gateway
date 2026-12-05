@@ -99,7 +99,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 
 ## API
 
-所有 `/v1/*` 都要帶 `Authorization: Bearer <金鑰>`。金鑰在管理頁發，有兩種身分：`normal` 與 `priority`。請求本體是 JSON，上限 1 MB。金鑰錯誤或沒帶回 401 `{ "ok": false, "reason": "unauthorized" }`。
+所有 `/v1/*` 都要帶 `Authorization: Bearer <金鑰>`。金鑰在管理頁發，有兩種身分：`normal` 與 `priority`。金鑰可另外設成「不存內文」（建立時勾選，或在金鑰清單切換）：該金鑰的請求紀錄只留時間、帳號、成敗、原因、耗時與 task，`prompt`、`response` 一律存空值。請求本體是 JSON，上限 1 MB。金鑰錯誤或沒帶回 401 `{ "ok": false, "reason": "unauthorized" }`。
 
 | 方法與路徑 | 用途 |
 | --- | --- |

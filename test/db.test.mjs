@@ -252,3 +252,25 @@ test('loadConfig 讀 keepOneForChat：預設 false，設 true 才開', () => {
   fs.writeFileSync(p, JSON.stringify({ accounts: acc, keepOneForChat: 'yes' }));
   assert.equal(loadConfig(p).keepOneForChat, false);
 });
+
+test('舊資料庫遷移後 api_keys 有 no_content 欄位，預設 0；create／setNoContent／lookup 正確', () => {
+  const dir = tmp();
+  const old = new DatabaseSync(path.join(dir, 'gateway.db'));
+  old.exec("CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, class TEXT NOT NULL CHECK (class IN ('priority','normal')), key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)");
+  old.exec("INSERT INTO api_keys (name, class, key_hash, created_at) VALUES ('舊金鑰', 'normal', 'h', 1)");
+  old.close();
+  const db = openDb(dir);
+  assert.equal(db.keys.list()[0].noContent, false);
+  const raw = new DatabaseSync(path.join(dir, 'gateway.db'));
+  assert.equal(raw.prepare('SELECT no_content FROM api_keys').get().no_content, 0);
+  raw.close();
+  const a = db.keys.create('a', 'normal');
+  const b = db.keys.create('b', 'normal', null, { noContent: true });
+  assert.equal(db.keys.lookup(a.key).noContent, false);
+  assert.equal(db.keys.lookup(b.key).noContent, true);
+  assert.equal(db.keys.setNoContent(a.id, true), true);
+  assert.equal(db.keys.lookup(a.key).noContent, true);
+  db.keys.setNoContent(a.id, false);
+  assert.equal(db.keys.lookup(a.key).noContent, false);
+  db.close();
+});

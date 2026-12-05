@@ -127,16 +127,18 @@ export function keysPage({ base, csrf, keys, tz, created }) {
   const act = `${esc(base)}/admin/keys`;
   const notice = created ? `<div class="notice"><p><strong>已建立金鑰「${esc(created.name)}」。</strong>明文只顯示這一次，離開此頁就看不到了，請現在複製：</p><code class="key-reveal">${esc(created.key)}</code></div>` : '';
   const rows = keys.map((k) => `<tr><td class="num">${k.id}</td><td><span class="acct"><b>${esc(k.name)}</b></span>${k.note ? `<div class="muted key-note">${esc(k.note)}</div>` : ''}</td><td>${classChip(k.class)}</td><td><code>${esc(k.key_prefix ?? '')}…</code></td>
-<td>${k.enabled ? '<span class="chip chip-ok">啟用</span>' : '<span class="chip chip-mute">停用</span>'}</td><td class="nowrap">${esc(fmtShort(k.created_at, tz))}</td>
+<td>${k.enabled ? '<span class="chip chip-ok">啟用</span>' : '<span class="chip chip-mute">停用</span>'}${k.noContent ? ' <span class="chip chip-mute">不存內文</span>' : ''}</td><td class="nowrap">${esc(fmtShort(k.created_at, tz))}</td>
 <td class="actions"><div class="acts"><details class="pop"><summary>編輯</summary><form method="post" action="${act}" class="pop-body pop-edit">${csrfField(csrf)}<input type="hidden" name="id" value="${k.id}"><input type="hidden" name="action" value="edit">
 <label>名稱<input name="name" value="${esc(k.name)}" maxlength="60" required></label><label>備註<input name="note" value="${esc(k.note ?? '')}" maxlength="200" placeholder="可留空，最多 200 字"></label><button>儲存</button></form></details>
 <form method="post" action="${act}">${csrfField(csrf)}<input type="hidden" name="id" value="${k.id}"><button class="ghost" name="action" value="${k.enabled ? 'disable' : 'enable'}">${k.enabled ? '停用' : '啟用'}</button></form>
+<form method="post" action="${act}">${csrfField(csrf)}<input type="hidden" name="id" value="${k.id}"><button class="ghost" name="action" value="${k.noContent ? 'nocontent_off' : 'nocontent_on'}">${k.noContent ? '改為存內文' : '改為不存內文'}</button></form>
 <details class="pop"><summary>刪除</summary><form method="post" action="${act}" class="pop-body">${csrfField(csrf)}<input type="hidden" name="id" value="${k.id}"><span>刪除後無法復原</span><button class="danger" name="action" value="delete">確定刪除</button></form></details></div></td></tr>`).join('');
   return `${notice}<section><div class="section-title"><h2>新增金鑰</h2><span>優先金鑰在每週額度低於保留門檻時仍可使用</span></div>
 <form method="post" action="${act}" class="form-grid">${csrfField(csrf)}<input type="hidden" name="action" value="create">
 <div class="form-row"><label>名稱<input name="name" maxlength="60" required placeholder="例如：排程工作"></label>
 <label>類別<select name="class"><option value="normal">一般（normal）</option><option value="priority">優先（priority）</option></select></label><button>建立</button></div>
-<label>備註<input name="note" maxlength="200" placeholder="用途、負責的人（可留空，最多 200 字）"></label></form></section>
+<label>備註<input name="note" maxlength="200" placeholder="用途、負責的人（可留空，最多 200 字）"></label>
+<label><input type="checkbox" name="no_content" value="1"> 不存內文（請求紀錄不保留提示與回應）</label></form></section>
 <section><div class="section-title"><h2>金鑰清單</h2><span>列表只顯示開頭 8 碼</span></div>${table(['編號', '名稱與備註', '類別', '開頭', '狀態', '建立', '操作'], rows || empty(7, '還沒有金鑰'))}</section>`;
 }
 

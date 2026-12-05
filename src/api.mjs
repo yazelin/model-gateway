@@ -60,13 +60,18 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     try { db.requests.add(row); } catch { console.error('[api] 寫入請求紀錄失敗'); }
   }
 
+  // 金鑰設為「不存內文」時，提示與回應（含錯誤細節）一律不寫進紀錄
+  function logK(id, row) {
+    log(id?.noContent ? { ...row, prompt: null, response: null } : row);
+  }
+
   async function chat(req, res, id, body, signal) {
     const { prompt, model } = body;
     if (typeof prompt !== 'string' || !prompt || typeof model !== 'string' || !model.trim()) return send(res, 400, { ok: false, reason: 'bad_request' });
     const task = str(body.task) ?? 'chat';
     // 封鎖的模型（含 fable 各種寫法）在決定供應商之前就擋掉：記一筆，不碰帳號池
     if (isBlocked(model, blockedExtra)) {
-      log({ key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt });
+      logK(id, { key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt });
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
     const prov = providerOf(model);
@@ -80,14 +85,14 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     });
     const ms = now() - t0;
     const base = { key_id: id.id, task, provider: prov, kind: 'chat', ms, prompt };
-    if (r.reason === 'aborted') { log({ ...base, account: r.account, ok: 0, reason: 'aborted' }); return; }
+    if (r.reason === 'aborted') { logK(id, { ...base, account: r.account, ok: 0, reason: 'aborted' }); return; }
     if (r.ok) {
-      log({ ...base, account: r.account, ok: 1, response: r.text });
+      logK(id, { ...base, account: r.account, ok: 1, response: r.text });
       return send(res, 200, { ok: true, text: r.text, ...(r.json !== undefined ? { json: r.json } : {}), account: r.account, ms });
     }
     // all_failed：把每個帳號失敗的原因（含私有細節）寫進私有紀錄，排查用；回給呼叫端的仍只有 reason
     const failDetail = r.reason === 'all_failed' && Array.isArray(r.attempts) ? JSON.stringify(r.attempts) : null;
-    log({ ...base, account: r.account, ok: 0, reason: r.reason, response: r.privateText ?? r.privateDetail ?? failDetail ?? r.detail ?? null });
+    logK(id, { ...base, account: r.account, ok: 0, reason: r.reason, response: r.privateText ?? r.privateDetail ?? failDetail ?? r.detail ?? null });
     if (r.reason === 'bad_output') return send(res, 200, { ok: false, reason: 'bad_output' });
     // 模型名稱失效：呼叫端帶的 model 不對（例如被下架），換帳號也一樣，回 400 讓呼叫端知道要改名稱
     if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
@@ -106,7 +111,7 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     const model = body.model === undefined || body.model === null ? undefined : body.model;
     if (model !== undefined && (typeof model !== 'string' || !model.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
     if (model !== undefined && isBlocked(model, blockedExtra)) {
-      log({ key_id: id.id, task, provider: prov, kind: 'lease', ok: 0, reason: 'bad_model' });
+      logK(id, { key_id: id.id, task, provider: prov, kind: 'lease', ok: 0, reason: 'bad_model' });
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
     // prefer：帳號名稱清單（最多 10 個非空字串）；只調順序，不認得的名字由 pool 忽略
@@ -114,13 +119,13 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     if (!Array.isArray(prefer) || prefer.length > 10 || prefer.some((n) => typeof n !== 'string' || !n.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
     const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true, prefer });
     const base = { key_id: id.id, task, provider: prov, kind: 'lease', account: r.account };
-    if (r.reason === 'aborted') { log({ ...base, ok: 0, reason: 'aborted' }); return; }
+    if (r.reason === 'aborted') { logK(id, { ...base, ok: 0, reason: 'aborted' }); return; }
     if (r.leaseId !== undefined) {
-      if (signal.aborted) { pool.returnLease(r.leaseId, { ok: false }); log({ ...base, ok: 0, reason: 'aborted' }); return; }
-      log({ ...base, ok: 1 });
+      if (signal.aborted) { pool.returnLease(r.leaseId, { ok: false }); logK(id, { ...base, ok: 0, reason: 'aborted' }); return; }
+      logK(id, { ...base, ok: 1 });
       return send(res, 200, { leaseId: r.leaseId, account: r.account, provider: prov, homes: r.homes });
     }
-    log({ ...base, ok: 0, reason: r.reason });
+    logK(id, { ...base, ok: 0, reason: r.reason });
     if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
@@ -129,13 +134,13 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
   function returnLease(req, res, id, body, leaseId) {
     // 只有借出時用的那把金鑰能歸還，別的金鑰回 403 not_owner
     const r = pool.returnLease(leaseId, { ok: body.ok !== false, ms: body.ms, keyId: id.id });
-    log({ key_id: id.id, task: `return:${leaseId}`, kind: 'lease', ms: num(body.ms), ok: r.ok ? 1 : 0, reason: r.ok ? 'return' : r.reason });
+    logK(id, { key_id: id.id, task: `return:${leaseId}`, kind: 'lease', ms: num(body.ms), ok: r.ok ? 1 : 0, reason: r.ok ? 'return' : r.reason });
     if (r.ok) return send(res, 200, { ok: true });
     return send(res, r.reason === 'not_found' ? 404 : r.reason === 'not_owner' ? 403 : 409, { ok: false, reason: r.reason });
   }
 
   function report(req, res, id, body) {
-    log({ key_id: id.id, task: str(body.task), provider: str(body.provider, 50), account: str(body.account, 50), kind: 'report', ms: num(body.ms), ok: body.ok === false ? 0 : 1 });
+    logK(id, { key_id: id.id, task: str(body.task), provider: str(body.provider, 50), account: str(body.account, 50), kind: 'report', ms: num(body.ms), ok: body.ok === false ? 0 : 1 });
     send(res, 200, { ok: true });
   }
 

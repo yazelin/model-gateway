@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   class TEXT NOT NULL CHECK (class IN ('priority','normal')),
   key_hash TEXT NOT NULL UNIQUE,
   enabled INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  no_content INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS accounts (
   name TEXT PRIMARY KEY,
@@ -75,6 +76,10 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     if (!db.prepare('PRAGMA table_info(api_keys)').all().some((c) => c.name === 'note')) {
       db.exec('ALTER TABLE api_keys ADD COLUMN note TEXT');
     }
+    // 舊資料庫的 api_keys 沒有 no_content 欄位：補上（預設 0＝照常存內文）
+    if (!db.prepare('PRAGMA table_info(api_keys)').all().some((c) => c.name === 'no_content')) {
+      db.exec('ALTER TABLE api_keys ADD COLUMN no_content INTEGER DEFAULT 0');
+    }
     db.exec('PRAGMA wal_checkpoint(PASSIVE)');
   } finally {
     process.umask(oldMask);
@@ -85,19 +90,24 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
 
   const keys = {
     // 金鑰只存雜湊，明文只在建立時回傳一次。
-    create(name, cls, note = null) {
+    create(name, cls, note = null, { noContent = false } = {}) {
       const key = 'mg_' + crypto.randomBytes(24).toString('base64url');
-      const r = db.prepare('INSERT INTO api_keys (name, class, key_hash, key_prefix, note, enabled, created_at) VALUES (?,?,?,?,?,1,?)')
-        .run(name, cls, hash(key), key.slice(0, 8), note || null, now());
+      const r = db.prepare('INSERT INTO api_keys (name, class, key_hash, key_prefix, note, enabled, created_at, no_content) VALUES (?,?,?,?,?,1,?,?)')
+        .run(name, cls, hash(key), key.slice(0, 8), note || null, now(), noContent ? 1 : 0);
       return { id: Number(r.lastInsertRowid), key };
     },
     lookup(key) {
       if (typeof key !== 'string' || !key) return null;
-      const row = db.prepare('SELECT id, name, class FROM api_keys WHERE key_hash = ? AND enabled = 1').get(hash(key));
-      return row ? { ...row } : null;
+      const row = db.prepare('SELECT id, name, class, no_content FROM api_keys WHERE key_hash = ? AND enabled = 1').get(hash(key));
+      if (!row) return null;
+      const { no_content, ...rest } = row;
+      return { ...rest, noContent: !!no_content };
     },
     setEnabled(id, on) {
       db.prepare('UPDATE api_keys SET enabled = ? WHERE id = ?').run(on ? 1 : 0, id);
+    },
+    setNoContent(id, on) {
+      return db.prepare('UPDATE api_keys SET no_content = ? WHERE id = ?').run(on ? 1 : 0, id).changes > 0;
     },
     // 改名稱；回傳是否真的有這把金鑰
     rename(id, name) {
@@ -111,7 +121,7 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
       db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
     },
     list() {
-      return db.prepare('SELECT id, name, class, key_prefix, note, enabled, created_at FROM api_keys ORDER BY id').all().map((r) => ({ ...r }));
+      return db.prepare('SELECT id, name, class, key_prefix, note, enabled, created_at, no_content FROM api_keys ORDER BY id').all().map(({ no_content, ...r }) => ({ ...r, noContent: !!no_content }));
     },
   };
 

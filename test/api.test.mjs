@@ -92,6 +92,27 @@ test('chat 成功：記一筆請求，帳號正確，存提示與回應，不存
   } finally { delete process.env.FAKE_AGY_RESPONSE; await s.stop(); }
 });
 
+test('不存內文的金鑰：成功與失敗都不存 prompt／response，其餘欄位照舊；一般金鑰照存', async () => {
+  const s = await boot();
+  process.env.FAKE_AGY_RESPONSE = 'ANSWER-NC';
+  try {
+    const nc = s.db.keys.create('mori', 'normal', null, { noContent: true });
+    let r = await s.call('/v1/chat', { method: 'POST', key: nc.key, body: chatBody() });
+    assert.equal(r.status, 200);
+    r = await s.call('/v1/chat', { method: 'POST', key: nc.key, body: chatBody({ model: 'fable' }) });
+    assert.equal(r.status, 400);
+    r = await s.call('/v1/chat', { method: 'POST', key: s.keys.normal, body: chatBody() });
+    const rows = s.db.requests.list();
+    const mine = rows.filter((x) => x.key_id === nc.id);
+    assert.equal(mine.length, 2);
+    for (const x of mine) { assert.equal(x.prompt, null); assert.equal(x.response, null); }
+    assert.equal(mine.some((x) => x.ok === 1 && x.account === 'a' && x.kind === 'chat' && x.task === 't'), true);
+    const other = rows.find((x) => x.key_id !== nc.id);
+    assert.equal(other.prompt, 'SECRET-PROMPT');
+    assert.equal(other.response, 'ANSWER-NC');
+  } finally { delete process.env.FAKE_AGY_RESPONSE; await s.stop(); }
+});
+
 test('normal 在保留線外回 429 reserve；priority 照用', async () => {
   const t0 = Date.now();
   const u = usageText(80, 10, t0 + 3600e3, t0 + 3 * 86400e3); // 週剩 10% < 20%

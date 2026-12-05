@@ -212,13 +212,17 @@ export function createAdmin({ config, db, pool, now = Date.now }) {
       const nameOk = name.length >= 1 && name.length <= 60, noteOk = note.length <= 200;
       if (f.action === 'create') {
         if (!nameOk || !noteOk || !['priority', 'normal'].includes(f.class)) return bad('名稱要 1 到 60 字，備註最多 200 字');
-        const { key } = db.keys.create(name, f.class, note);
+        const { key } = db.keys.create(name, f.class, note, { noContent: f.no_content === '1' });
         return keysView({ name, key }); // 明文只在這次回應出現，不轉址
       }
       if (f.action === 'edit' && Number.isInteger(id)) {
         if (!nameOk || !noteOk) return bad('名稱要 1 到 60 字，備註最多 200 字');
         if (!db.keys.rename(id, name)) return bad('找不到這把金鑰');
         db.keys.setNote(id, note);
+        return redirect(res, '/admin/keys');
+      }
+      if (['nocontent_on', 'nocontent_off'].includes(f.action) && Number.isInteger(id)) {
+        db.keys.setNoContent(id, f.action === 'nocontent_on');
         return redirect(res, '/admin/keys');
       }
       if (['disable', 'enable', 'delete'].includes(f.action) && Number.isInteger(id)) {

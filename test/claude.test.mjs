@@ -100,7 +100,7 @@ test('chat：參數完全照規定、prompt 走 stdin、帶設定資料夾', asy
     assert.deepEqual(r, { ok: true, text: 'hello' });
   });
   const [l] = logLines(log);
-  assert.deepEqual(l.args, ['-p', '--model', 'sonnet', '--output-format', 'json', '--tools', '', '--no-session-persistence']);
+  assert.deepEqual(l.args, ['-p', '--model', 'sonnet', '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config']);
   assert.equal(l.stdin, 'SECRET-PROMPT');
   assert.equal(l.configDir, home);
   assert.ok(!l.args.join(' ').includes('SECRET-PROMPT'));
@@ -114,7 +114,7 @@ test('chat：有 schema 取 structured_output，參數多 --json-schema', async 
     assert.equal(r.ok, true);
     assert.deepEqual(r.json, { a: 1 });
   });
-  assert.deepEqual(logLines(log)[0].args, ['-p', '--model', 'haiku', '--output-format', 'json', '--json-schema', schema, '--tools', '', '--no-session-persistence']);
+  assert.deepEqual(logLines(log)[0].args, ['-p', '--model', 'haiku', '--output-format', 'json', '--json-schema', schema, '--tools', '', '--no-session-persistence', '--strict-mcp-config']);
 });
 
 test('chat：有 schema 但沒有 structured_output 時解析 result；解析不了 bad_output', async () => {
@@ -180,7 +180,7 @@ test('fetchUsage：參數、設定資料夾、解析', async () => {
     assert.equal(u.five, 100);
   });
   const [l] = logLines(log);
-  assert.deepEqual(l.args, ['-p', '/usage', '--output-format', 'text', '--no-session-persistence']);
+  assert.deepEqual(l.args, ['-p', '/usage', '--output-format', 'text', '--no-session-persistence', '--strict-mcp-config']);
   assert.equal(l.configDir, home);
   const bad = tmp();
   fs.writeFileSync(path.join(bad, 'fake-usage.txt'), 'Error: not logged in');

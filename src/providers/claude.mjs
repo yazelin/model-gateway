@@ -100,7 +100,7 @@ const accountEnv = (home) => ({
 // 不支援 mcpOff（claude 帳號不關 MCP）。呼叫端必須已持有該帳號的鎖。
 // 回傳的 detail 只會是固定代碼；privateDetail／privateText 可能含提示或回應內容，只准進私人請求紀錄。
 export async function chat({ bin = 'claude', home, model, prompt, schema, timeoutSec = 180, timeoutMs, signal, graceMs, killMs }) {
-  const args = ['-p', '--model', model, '--output-format', 'json', ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence'];
+  const args = ['-p', '--model', model, '--output-format', 'json', ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence', '--strict-mcp-config'];
   const r = await runAgy({ bin, args, input: prompt, env: accountEnv(home), timeoutMs: timeoutMs ?? (timeoutSec + 60) * 1000, graceMs, killMs, signal });
   const priv = r.stderr.slice(0, 300);
   if (r.aborted) return { ok: false, reason: 'aborted', detail: 'aborted' };
@@ -127,6 +127,6 @@ export async function chat({ bin = 'claude', home, model, prompt, schema, timeou
 }
 
 export async function fetchUsage({ bin = 'claude', home, timeoutMs = 20000, now = Date.now() }) {
-  const r = await runAgy({ bin, args: ['-p', '/usage', '--output-format', 'text', '--no-session-persistence'], env: accountEnv(home), timeoutMs });
+  const r = await runAgy({ bin, args: ['-p', '/usage', '--output-format', 'text', '--no-session-persistence', '--strict-mcp-config'], env: accountEnv(home), timeoutMs });
   return r.code === 0 ? parseClaudeUsage(r.stdout, now) : undefined;
 }

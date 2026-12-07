@@ -1153,7 +1153,7 @@ test('額度：claude 帳號用 claude 的 fetchUsage（設定資料夾、剩餘
     });
     const usageCalls = readLog(s.claudeLog).filter((l) => l.args[1] === '/usage');
     assert.deepEqual(usageCalls.map((l) => l.configDir).sort(), [s.home.c, s.home.d].sort());
-    assert.deepEqual(usageCalls[0].args, ['-p', '/usage', '--output-format', 'text', '--no-session-persistence']);
+    assert.deepEqual(usageCalls[0].args, ['-p', '/usage', '--output-format', 'text', '--no-session-persistence', '--strict-mcp-config']);
     const st = pool.status();
     assert.deepEqual(st.map((x) => [x.name, x.provider]), [['a', 'agy'], ['c', 'claude'], ['d', 'claude']]);
     assert.equal(st.find((x) => x.name === 'a').usage.five, 80);

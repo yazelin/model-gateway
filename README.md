@@ -167,6 +167,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 - 只有借出時用的那把金鑰能歸還；用別的金鑰歸還回 403 `not_owner`，借據不動。
 - 借不到時與 chat 相同：429 `reserve`／`unavailable`／`busy`，500 `lock_error`／`internal`。`busy` 一樣帶 `retryAt`：有帳號借出時是最早的借據到期時間，否則是 60 秒後。
 - `homes` 是這個帳號整份 `callerHomes` 對照，呼叫端自己挑要用的路徑。
+- `where`（選填）：如果是任一帳號 `callerHomes` 裡有值（非空字串）的鍵，只借 `callerHomes` 有這個鍵的帳號（例如 `jinn` 只會借到有 `jinn` home 的帳號）；同供應商、model 允許的帳號一個都沒有就回 400 `no_home`（設定對不上，重試也一樣，所以不是 429）。有這個 home 但正忙或被排除的帳號照舊回 429。`where` 不是任何帳號的鍵時只當紀錄用的標籤，不篩帳號（例如 `repair`、`kb-exp`，它們自己拿 `homes.host`）。
 - `provider`（`agy` 或 `claude`，預設 `agy`，其他值回 400 `bad_request`）決定借哪一種帳號；回應的 `provider` 是借到的帳號的供應商。
 - `prefer`（選填）：帳號名稱陣列，最多 10 個非空字串，其他格式回 400 `bad_request`。在「本來就借得到」的帳號（同供應商、model 允許、門檻與 `strict` 規則不變、沒被借出、沒冷卻）之中，`prefer` 裡的先試，照給的順序，之後才是一般排序（週額度最早重置的先等）。`prefer` 不會讓借不到的帳號變成借得到（冷卻中、五小時低於 `min5h` 且 `strict`、已借出、model 不允許的都照舊排除，改借別的帳號）；不認得的名字直接忽略。
 - `model` 選填：帶了就只借允許該模型的帳號；模型在封鎖清單內，或沒有任何該供應商的帳號允許它，回 400 `bad_model`。沒帶就不看模型。借出後借用者拿到 HOME 自己跑 CLI，撞到模型名稱失效要自己辨認（agy 是 `invalid model selection`／`not recognized as a known model` 訊息）。

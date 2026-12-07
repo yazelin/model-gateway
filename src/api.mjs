@@ -127,6 +127,8 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     }
     logK(id, { ...base, ok: 0, reason: r.reason });
     if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
+    // no_home：where 要的 home 沒有任何候選帳號有，設定錯，回 400 讓呼叫端馬上失敗（429 會被當成晚點再試）
+    if (r.reason === 'no_home') return send(res, 400, { ok: false, reason: 'no_home' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
   }

@@ -176,6 +176,7 @@ export async function createPool({ config, db, providers, provider, now = Date.n
     try { return await job; } finally { inflight.delete(name); }
   }
 
+  const hasHome = (a, where) => { const h = a.callerHomes?.[where]; return typeof h === 'string' && h.length > 0; };
   // 這些帳號的額度與冷卻。query:false 只讀快取、不跑 /usage（給 keepOneForChat 看候選以外的帳號：
   // 判斷備用時不為不允許該模型的帳號跑任何指令）。
   async function snapshot(names, { query = true } = {}) {
@@ -188,9 +189,19 @@ export async function createPool({ config, db, providers, provider, now = Date.n
 
   // 候選＝同一個 provider、且（沒給 model 或帳號允許這個 model）。設定上一個候選都沒有回 bad_model，
   // 這一步在看啟用、冷卻、額度之前；不符合的帳號連額度都不查。fallback 照傳給 pickOrder。
-  async function order(keyClass, { provider: prov = 'agy', model, fallback = true, prefer = [] } = {}) {
-    const cands = config.accounts.filter((a) => provOf(a) === prov && (model === undefined || model === null || allows(a, model)));
+  // where（只有 lease 帶）：若是任一帳號 callerHomes 裡有值的鍵，候選只留下有這個 home 的帳號；
+  // 一個都沒有回 no_home（設定對不上，等多久都一樣）。不是任何帳號的鍵＝只當紀錄用的標籤，不篩（glitch 的 repair、kb-exp）。
+  async function order(keyClass, { provider: prov = 'agy', model, fallback = true, prefer = [], where } = {}) {
+    let cands = config.accounts.filter((a) => provOf(a) === prov && (model === undefined || model === null || allows(a, model)));
     if (!cands.length) return { order: [], reason: 'bad_model' };
+    if (typeof where === 'string' && where && config.accounts.some((a) => hasHome(a, where))) {
+      // keepOneForChat 判斷「借出後還有沒有別的帳號能代跑」只讀快取：被 where 篩掉、但模型允許的帳號照舊查額度（跟沒篩之前一樣），
+      // 不然快取空著會被當成不能代跑而一直回 keep_for_chat
+      const dropped = cands.filter((a) => !hasHome(a, where) && enabledOf(a));
+      cands = cands.filter((a) => hasHome(a, where));
+      if (!cands.length) return { order: [], reason: 'no_home' };
+      if (config.keepOneForChat && dropped.length) await Promise.all(dropped.map((a) => usage(a.name)));
+    }
     const accounts = cands.map((a) => ({ name: a.name, enabled: enabledOf(a) }));
     const names = accounts.filter((a) => a.enabled).map((a) => a.name);
     const seen = await snapshot(names);
@@ -351,8 +362,9 @@ export async function createPool({ config, db, providers, provider, now = Date.n
   // 借帳號：拿鎖並一直握著，直到歸還、收回、鎖遺失或關閉。拿不到任何一把回 reason:'busy'。
   // provider 沒給就是 agy（現有的借用者不變）；strict:true 時 priority 全被排除也不硬借（回 unavailable）。
   // prefer：帳號名稱清單，可借的帳號裡這些先試（排序在 pickOrder 做，不會讓不能借的帳號變能借）。
+  // where：是某帳號 callerHomes 的鍵時只借有這個 home 的帳號，都沒有回 no_home（見 order()）。
   async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, strict = false, prefer = [] } = {}) {
-    const o = await order(keyClass, { provider: prov, model, fallback: !strict, prefer });
+    const o = await order(keyClass, { provider: prov, model, fallback: !strict, prefer, where });
     if (o.reason) return passReason(o);
     // agy 帳號還有 MCP 狀態檔（上次關掉的 MCP 還沒開回來）就不借：借用者拿到的會是少了 MCP 的帳號；等 chat 開頭還原完再借
     let names = o.order.filter((n) => { const a = byName.get(n); return !isAgy(a) || !fs.existsSync(ctxOf(a).mcpStateFile); });

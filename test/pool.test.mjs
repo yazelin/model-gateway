@@ -20,7 +20,7 @@ const usageText = (five, week, fiveReset, weekReset) => [
 ].join('\n');
 
 // 建兩個帳號（a、b）的暫存環境。每個帳號一個 HOME 與一把鎖檔。
-function setup({ names = ['a', 'b'], usage = {}, mode = {}, now, extra = {} } = {}) {
+function setup({ names = ['a', 'b'], usage = {}, mode = {}, now, extra = {}, homes = {} } = {}) {
   const root = tmp();
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
@@ -32,7 +32,7 @@ function setup({ names = ['a', 'b'], usage = {}, mode = {}, now, extra = {} } = 
     fs.writeFileSync(path.join(root, name + '.lock'), ''); // 鎖檔要事先存在
     return {
       name, provider: 'agy', home, lockFile: path.join(root, name + '.lock'),
-      callerHomes: { caller: '/caller/' + name }, enabled: true, mcpOff: [],
+      callerHomes: homes[name] ?? { caller: '/caller/' + name }, enabled: true, mcpOff: [],
     };
   });
   const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, ...extra };
@@ -106,6 +106,53 @@ test('A 被借出時 withAccount 用 B；lease 回 homes', async () => {
   assert.equal(lockFree(s.accounts[0].lockFile), true);
   assert.equal(s.db.leases.list()[0].outcome, 'ok');
   assert.equal(s.db.leases.list()[0].ms, 100);
+  pool.close();
+});
+
+// .11 的實際設定：c 只有 host，d 有 host／jinn／jinn-host（2026-12-07 Jinn 借到 c 拿不到 home 的事故）
+const liveHomes = {
+  c: { host: '/host/c' },
+  d: { host: '/host/d', jinn: '/config/claude-d', 'jinn-host': '/host/d' },
+};
+
+test('where 是某帳號 callerHomes 的鍵：只借有這個 home 的帳號（jinn 只會借到 d，不會借到 c）', async () => {
+  const s = setup({ names: ['c', 'd'], homes: liveHomes });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  try {
+    const l = await pool.lease({ keyClass: 'normal', task: 'jinn', minutes: 10, where: 'jinn', waitSec: 0 });
+    assert.equal(l.account, 'd');
+    assert.equal(l.homes.jinn, '/config/claude-d');
+    // d 借出中：同樣 where 再借不能退到 c，要回 busy＋retryAt
+    const l2 = await pool.lease({ keyClass: 'normal', task: 'jinn', minutes: 10, where: 'jinn-host', waitSec: 0 });
+    assert.equal(l2.ok, false);
+    assert.equal(l2.reason, 'busy');
+    assert.ok(l2.retryAt > 0);
+    assert.equal(lockFree(s.accounts[0].lockFile), true, 'c 沒被借');
+  } finally { pool.close(); }
+});
+
+test('where 是 callerHomes 的鍵但同 provider 沒有帳號有：回 no_home，不借、不拿鎖', async () => {
+  const s = setup({ names: ['c', 'd'], homes: { c: { host: '/host/c' }, d: { host: '/host/d', jinn: '' } } });
+  const extraAcc = { ...s.accounts[0], name: 'x', provider: 'claude', callerHomes: { jinn: '/config/x' }, lockFile: path.join(s.root, 'x.lock') };
+  fs.writeFileSync(extraAcc.lockFile, '');
+  const pool = await createPool({ config: { ...s.config, accounts: [...s.accounts, extraAcc] }, db: s.db, providers: { agy: provider, claude: provider } });
+  try {
+    const l = await pool.lease({ keyClass: 'normal', task: 'jinn', minutes: 10, where: 'jinn', waitSec: 0 });
+    assert.deepEqual(l, { ok: false, reason: 'no_home' });
+    assert.equal(lockFree(s.accounts[0].lockFile), true);
+    assert.equal(lockFree(s.accounts[1].lockFile), true);
+    assert.equal(s.db.leases.list().length, 0);
+  } finally { pool.close(); }
+});
+
+test('where 照舊可借：box 是兩個帳號都有的鍵；不是任何帳號鍵的 where（repair、kb-exp）只當標籤', async () => {
+  const s = setup({ names: ['a', 'b'], homes: { a: { glitch: '/config', box: '/home/user' }, b: { glitch: '/config/b', box: '/w/b' } } });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  const l = await pool.lease({ keyClass: 'normal', task: '試玩', minutes: 10, where: 'box', waitSec: 0 });
+  assert.equal(l.account, 'a');
+  assert.equal(l.homes.box, '/home/user');
+  const l2 = await pool.lease({ keyClass: 'normal', task: '修理', minutes: 10, where: 'repair', waitSec: 0 });
+  assert.equal(l2.account, 'b');
   pool.close();
 });
 
@@ -883,6 +930,22 @@ test('keepOneForChat：另一個帳號正在代跑短呼叫（只被鎖住）仍
   pool.returnLease(l.leaseId, { ok: true });
   await chat;
   pool.close();
+});
+
+test('keepOneForChat＋where：被 where 篩掉的同 provider 帳號（c）額度也要查，才算得出它能代跑；jinn 借得到 d', async () => {
+  const t0 = Date.now();
+  const u = usageText(80, 60, t0 + 3600e3, t0 + 86400e3);
+  const s = setup({ names: ['c', 'd'], homes: liveHomes, usage: { c: u, d: u }, extra: { keepOneForChat: true } });
+  const pool = await createPool({ config: s.config, db: s.db, provider });
+  try {
+    const l = await pool.lease({ keyClass: 'normal', task: 'jinn', minutes: 10, where: 'jinn', waitSec: 0 });
+    assert.equal(l.account, 'd', JSON.stringify(l));
+    // d 借出後，c 是最後一個能代跑的：host 借 c 要被 keep_for_chat 拒絕
+    const l2 = await pool.lease({ keyClass: 'normal', task: 'host', minutes: 10, where: 'host', waitSec: 0 });
+    assert.equal(l2.reason, 'busy');
+    assert.equal(l2.why, 'keep_for_chat');
+    pool.returnLease(l.leaseId, { ok: true });
+  } finally { pool.close(); }
 });
 
 test('keepOneForChat 沒開：a 被排除、b 閒置照樣借出 b', async () => {

@@ -24,7 +24,7 @@ const usageText = (five, week, fiveReset, weekReset) => [
 ].join('\n');
 
 // 暫存環境＋隨機埠的伺服器；回傳 call(path, {method, key, body}) 與清理函式
-async function boot({ names = ['a'], claudeNames = [], usage = {}, mode = {}, extra = {} } = {}) {
+async function boot({ names = ['a'], claudeNames = [], usage = {}, mode = {}, extra = {}, homes = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-test-'));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
@@ -35,7 +35,7 @@ async function boot({ names = ['a'], claudeNames = [], usage = {}, mode = {}, ex
     if (mode[name]) fs.writeFileSync(path.join(home, 'fake-mode'), mode[name]);
     fs.writeFileSync(path.join(root, name + '.lock'), '');
     const isClaude = claudeNames.includes(name);
-    return { name, provider: isClaude ? 'claude' : 'agy', ...(isClaude ? { models: ['haiku', 'sonnet', 'claude-haiku-*'] } : {}), home, lockFile: path.join(root, name + '.lock'), callerHomes: { caller: '/caller/' + name }, enabled: true, mcpOff: [], mcpStateFile: '/x/secret-state' };
+    return { name, provider: isClaude ? 'claude' : 'agy', ...(isClaude ? { models: ['haiku', 'sonnet', 'claude-haiku-*'] } : {}), home, lockFile: path.join(root, name + '.lock'), callerHomes: homes[name] ?? { caller: '/caller/' + name }, enabled: true, mcpOff: [], mcpStateFile: '/x/secret-state' };
   });
   const config = { accounts, thresholds: { min5h: 15, reserveWeek: 20 }, dataDir, lockWaitSec: 2, ...extra };
   const db = openDb(dataDir);
@@ -229,6 +229,18 @@ test('lease／return 流程：借出時帳號忙，歸還後可再借；lease �
   assert.equal(l3.status, 200);
   for (const row of s.db.requests.list()) { assert.equal(row.prompt, null); assert.equal(row.response, null); }
   await s.stop();
+});
+
+test('lease 的 where 只借有那個 home 的帳號；同 provider 都沒有回 400 no_home（設定錯，不是 429 叫人等）', async () => {
+  const s = await boot({ names: ['a', 'b'], claudeNames: ['c'], homes: { a: { box: '/box/a' }, b: { jinn: '/config/b' }, c: { host: '/host/c' } } });
+  try {
+    const r = await s.call('/v1/lease', { method: 'POST', key: s.keys.normal, body: { task: 'jinn', minutes: 1, where: 'jinn', waitSec: 0, prefer: ['a'] } });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.account, 'b', 'jinn 的 home 只有 b 有，prefer a 也借 b');
+    const r2 = await s.call('/v1/lease', { method: 'POST', key: s.keys.normal, body: { task: 'jinn', minutes: 1, where: 'jinn', waitSec: 0, provider: 'claude' } });
+    assert.equal(r2.status, 400);
+    assert.deepEqual(r2.json, { ok: false, reason: 'no_home' });
+  } finally { await s.stop(); }
 });
 
 test('usage/report 記一筆，不存內容', async () => {

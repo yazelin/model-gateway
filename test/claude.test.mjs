@@ -225,3 +225,49 @@ test('chat 與 fetchUsage：子程序環境拿掉 ANTHROPIC_API_KEY、ANTHROPIC_
   assert.equal(lines.filter((l) => l === `CLAUDE_CONFIG_DIR=${home}`).length, 2, '兩次呼叫都帶設定資料夾');
   assert.equal(lines.filter((l) => l === 'KEEP_ME=yes').length, 2, '其他環境變數照常傳');
 });
+
+// 測試用的假圖：只有 PNG 檔頭加幾個位元組，不是真實圖片
+const FAKE_PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('fake-image-bytes')]);
+
+test('chat 帶圖：改用 stream-json 從 stdin 送圖，工具仍全關、argv 不含任何檔案路徑', async () => {
+  const home = tmp(), log = path.join(tmp(), 'log');
+  await withEnv({ FAKE_CLAUDE_LOG: log }, async () => {
+    const r = await chat({ bin, home, model: 'sonnet', prompt: 'SECRET-PROMPT', image: { data: FAKE_PNG.toString('base64'), mediaType: 'image/png' } });
+    assert.deepEqual(r, { ok: true, text: `saw 1 image/png ${FAKE_PNG.length}` });
+  });
+  const [l] = logLines(log);
+  assert.deepEqual(l.args, ['-p', '--model', 'sonnet', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--tools', '', '--no-session-persistence', '--strict-mcp-config']);
+  // 負控制：不開 Read、不給 allowedTools、不寫暫存檔讓 CLI 讀
+  assert.ok(!l.args.some((a) => /Read|allowed|\//.test(a)), l.args.join(' '));
+  const lines = l.stdin.trim().split('\n');
+  assert.equal(lines.length, 1);
+  const msg = JSON.parse(lines[0]);
+  assert.equal(msg.type, 'user');
+  assert.deepEqual(msg.message.content, [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: FAKE_PNG.toString('base64') } },
+    { type: 'text', text: 'SECRET-PROMPT' },
+  ]);
+});
+
+test('chat 帶圖＋schema：取最後一行 result 的 structured_output', async () => {
+  const home = tmp(), log = path.join(tmp(), 'log');
+  await withEnv({ FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_STRUCTURED: '{"guess":"房子"}' }, async () => {
+    const r = await chat({ bin, home, model: 'sonnet', prompt: 'p', schema: '{}', image: { data: FAKE_PNG.toString('base64'), mediaType: 'image/png' } });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.json, { guess: '房子' });
+  });
+  assert.ok(logLines(log)[0].args.includes('--json-schema'));
+});
+
+test('chat 帶圖：quota、badmodel 照樣分類；stream 輸出沒有 result 行算 bad_output', async () => {
+  const image = { data: FAKE_PNG.toString('base64'), mediaType: 'image/png' };
+  const run = async (mode) => {
+    const home = tmp();
+    fs.writeFileSync(path.join(home, 'fake-mode'), mode);
+    return chat({ bin, home, model: 'sonnet', prompt: 'p', image });
+  };
+  assert.equal((await run('quota')).reason, 'quota');
+  assert.equal((await run('badmodel')).reason, 'bad_model');
+  const j = await run('badjson');
+  assert.equal(j.reason, 'bad_output');
+});

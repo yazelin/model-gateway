@@ -99,15 +99,23 @@ const accountEnv = (home) => ({
 // 呼叫模型。prompt 走 stdin（不進 argv），設定資料夾用 CLAUDE_CONFIG_DIR 指定，工具全關。
 // 不支援 mcpOff（claude 帳號不關 MCP）。呼叫端必須已持有該帳號的鎖。
 // 回傳的 detail 只會是固定代碼；privateDetail／privateText 可能含提示或回應內容，只准進私人請求紀錄。
-export async function chat({ bin = 'claude', home, model, prompt, schema, timeoutSec = 180, timeoutMs, signal, graceMs, killMs }) {
-  const args = ['-p', '--model', model, '--output-format', 'json', ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence', '--strict-mcp-config'];
-  const r = await runAgy({ bin, args, input: prompt, env: accountEnv(home), timeoutMs: timeoutMs ?? (timeoutSec + 60) * 1000, graceMs, killMs, signal });
+// image（選填）：{ data: base64 字串, mediaType: 'image/png'|'image/jpeg'|'image/webp' }，由 api 驗過。
+// 帶圖時改用 stream-json：圖跟提示包成一則使用者訊息從 stdin 送進去，工具照樣全關（不開 Read、不寫暫存檔）；
+// 輸出是一行一個 JSON，取最後一行 type 為 result 的那行，欄位跟 json 輸出相同。
+export async function chat({ bin = 'claude', home, model, prompt, schema, image, timeoutSec = 180, timeoutMs, signal, graceMs, killMs }) {
+  const io = image ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json'];
+  const args = ['-p', '--model', model, ...io, ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence', '--strict-mcp-config'];
+  const input = image ? `${JSON.stringify({ type: 'user', message: { role: 'user', content: [
+    { type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } },
+    { type: 'text', text: prompt },
+  ] } })}\n` : prompt;
+  const r = await runAgy({ bin, args, input, env: accountEnv(home), timeoutMs: timeoutMs ?? (timeoutSec + 60) * 1000, graceMs, killMs, signal });
   const priv = r.stderr.slice(0, 300);
   if (r.aborted) return { ok: false, reason: 'aborted', detail: 'aborted' };
   if (r.spawnError) return { ok: false, reason: 'error', detail: 'spawn_error', privateDetail: priv };
   if (r.timedOut) return { ok: false, reason: 'error', detail: 'timeout', privateDetail: priv };
   let j;
-  try { j = JSON.parse(r.stdout); } catch { j = undefined; }
+  try { j = image ? lastResult(r.stdout) : JSON.parse(r.stdout); } catch { j = undefined; }
   const isObj = j && typeof j === 'object' && !Array.isArray(j);
   if (r.code !== 0 || (isObj && j.is_error === true)) {
     const result = isObj && j.result != null ? (typeof j.result === 'string' ? j.result : JSON.stringify(j.result)) : '';
@@ -124,6 +132,17 @@ export async function chat({ bin = 'claude', home, model, prompt, schema, timeou
   const parsed = parseLooseJson(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
   if (parsed.ok) return { ok: true, text, json: parsed.value };
   return { ok: false, reason: 'bad_output', detail: 'bad_output', privateText: text };
+}
+
+// stream-json 輸出：從最後一行往前找 type 為 result 的那行；沒有回 undefined
+function lastResult(out) {
+  const lines = String(out).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i].trim();
+    if (!l) continue;
+    try { const o = JSON.parse(l); if (o && o.type === 'result') return o; } catch { /* 不是 JSON 的行跳過 */ }
+  }
+  return undefined;
 }
 
 export async function fetchUsage({ bin = 'claude', home, timeoutMs = 20000, now = Date.now() }) {

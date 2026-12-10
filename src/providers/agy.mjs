@@ -194,7 +194,9 @@ export function parseLooseJson(text) {
   return { ok: false };
 }
 
-export async function chat({ bin = 'agy', home, model, prompt, schema, timeoutSec = 180, timeoutMs, mcpOff = [], mcpStateFile, graceMs, killMs, signal }) {
+export async function chat({ bin = 'agy', home, model, prompt, schema, image, timeoutSec = 180, timeoutMs, mcpOff = [], mcpStateFile, graceMs, killMs, signal }) {
+  // agy 不支援讀圖：api 已先回 400 image_unsupported，這裡再擋一次，不把圖靜默丟掉
+  if (image) return { ok: false, reason: 'error', detail: 'image_unsupported' };
   const deadline = Date.now() + (timeoutMs ?? (timeoutSec + 60) * 1000);
   const left = (floor = 1000) => Math.max(floor, deadline - Date.now());
   const opt = { bin, home, graceMs, killMs };

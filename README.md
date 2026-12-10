@@ -99,12 +99,12 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 
 ## API
 
-所有 `/v1/*` 都要帶 `Authorization: Bearer <金鑰>`。金鑰在管理頁發，有兩種身分：`normal` 與 `priority`。金鑰可另外設成「不存內文」（建立時勾選，或在金鑰清單切換）：該金鑰的請求紀錄只留時間、帳號、成敗、原因、耗時與 task，`prompt`、`response` 一律存空值。請求本體是 JSON，上限 1 MB。金鑰錯誤或沒帶回 401 `{ "ok": false, "reason": "unauthorized" }`。
+所有 `/v1/*` 都要帶 `Authorization: Bearer <金鑰>`。金鑰在管理頁發，有兩種身分：`normal` 與 `priority`。金鑰可另外設成「不存內文」（建立時勾選，或在金鑰清單切換）：該金鑰的請求紀錄只留時間、帳號、成敗、原因、耗時與 task，`prompt`、`response` 一律存空值。請求本體是 JSON，上限 1 MB（`/v1/chat` 因為可附圖放寬到 4 MB，但 `prompt` 本身仍最多 1 MB）。金鑰錯誤或沒帶回 401 `{ "ok": false, "reason": "unauthorized" }`。
 
 | 方法與路徑 | 用途 |
 | --- | --- |
 | `GET /health` | 不需金鑰，回 `{ "status": "ok" }` |
-| `POST /v1/chat` | 閘道代跑一次文字呼叫 |
+| `POST /v1/chat` | 閘道代跑一次呼叫（文字，claude 模型可附一張圖） |
 | `POST /v1/lease` | 借出一個帳號，借出期間閘道持有該帳號的鎖 |
 | `POST /v1/lease/<leaseId>/return` | 歸還 |
 | `POST /v1/usage/report` | 呼叫端回報自己用掉的一次呼叫（只留紀錄） |
@@ -115,12 +115,15 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 請求：
 
 ```
-{ "prompt": "...", "model": "...", "task": "標籤", "timeoutSec": 180, "waitSec": 60, "schema": { ... } }
+{ "prompt": "...", "model": "...", "task": "標籤", "timeoutSec": 180, "waitSec": 60, "schema": { ... },
+  "image": { "data": "<base64>", "type": "png" }, "prefer": ["帳號名"] }
 ```
 
 - `prompt`、`model` 必填；`task` 只是紀錄用的標籤（預設 `chat`）。
 - `timeoutSec` 範圍 1 到 300（預設 180）；`waitSec` 是等鎖最多幾秒，範圍 0 到 120（預設 60，要快回的呼叫帶小一點）。
 - `schema` 可為物件或字串；有帶的話要求模型回符合的 JSON。
+- `image`（選填）：附一張圖讓模型看。`type` 只收 `png`、`jpeg`（`jpg` 也可）、`webp`；`data` 是標準 base64（不帶 `data:` 前綴），解碼後最多 2 MB，檔頭要跟 `type` 對得上。資料不對回 400 `bad_image`，太大回 400 `image_too_large`，都不碰帳號。只有 claude 模型讀得了圖：送給 agy 模型回 400 `image_unsupported`（不會把圖丟掉只跑文字）。claude 帳號收到圖時改用 `claude -p --input-format stream-json --output-format stream-json`，圖跟提示包成一則訊息從 stdin 送進去，工具照樣全關，不開 Read、不寫暫存檔。請求紀錄的 `prompt` 欄位只存提示加一行 `[附圖 png 12 KB]`，不存圖。`image: null` 當作沒帶。
+- `prefer`（選填）：帳號名稱陣列，規則同 `/v1/lease` 的 `prefer`（只在可用的帳號裡調順序，最多 10 個非空字串，其他格式回 400 `bad_request`）。例如兩個 claude 帳號都允許 `sonnet`，要先用其中一個就帶它的名字；那個帳號忙或被排除時照常換別的。
 - 照 `model` 決定供應商：`haiku`、`sonnet`、`opus` 與 `claude-` 開頭的名稱派給 claude 帳號，其他名稱派給 agy 帳號。封鎖的模型（含 `fable` 各種寫法與 `blockedModels`）先被擋掉，不會走到這一步。請求紀錄的 provider 欄位記實際用的供應商。
 
 成功回 200：
@@ -138,8 +141,9 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 | 200 | `{ "ok": false, "reason": "bad_output" }` | 模型回的 JSON 壞掉或不符 `schema`；不重試、不換帳號 |
 | 400 | `bad_request`、`bad_json` | 缺必填欄位（`model` 是空字串或全空白也算）、本體不是 JSON 物件 |
 | 400 | `bad_model` | `model` 在封鎖清單內（含 fable 各種寫法），或沒有任何帳號允許它：直接回，不碰帳號池，只留一筆請求紀錄。另外也用於 `model` 名稱失效（例如供應商下架或改名，agy 回 `invalid model selection`／`not recognized as a known model`）；每個帳號結果都一樣，所以不換帳號、只試一個。呼叫端要改模型名稱，建議把這個結果當成要馬上通知人的警報 |
+| 400 | `bad_image`、`image_too_large`、`image_unsupported` | `image` 資料不對、解碼後超過 2 MB、送給不能讀圖的 agy 模型（見上面 `image`） |
 | 401 | `unauthorized` | 金鑰無效 |
-| 413 | `too_large` | 本體超過 1 MB |
+| 413 | `too_large` | 本體超過上限，或 `prompt` 超過 1 MB |
 | 429 | `reserve` | 所有帳號都被排除，而這把金鑰是 `normal`（`priority` 不會得到這個結果，會照順序硬用） |
 | 429 | `unavailable` | 沒有帳號可用（例如全部停用或冷卻中），可能帶 `retryAt`（毫秒時間戳） |
 | 429 | `busy` | 帳號都忙，等鎖等到 `waitSec` 仍拿不到，一個帳號都沒試到。帶 `retryAt`：有帳號借出時是最早的借據到期時間，否則是 60 秒後 |

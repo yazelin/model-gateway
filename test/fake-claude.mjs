@@ -5,6 +5,8 @@
 //   FAKE_CLAUDE_RESPONSE  ok 模式的 result 字串（預設 hello）
 //   FAKE_CLAUDE_STRUCTURED ok 模式帶 --json-schema 時的 structured_output（JSON 字串，預設 {"ok":true}）
 //   FAKE_CLAUDE_SLEEP     sleep 模式睡幾秒
+//   帶 --input-format stream-json 時：stdin 每行一個 JSON 訊息，輸出改成一行一個 JSON（stream-json），
+//   最後一行是 result；ok 模式沒設 FAKE_CLAUDE_RESPONSE 時回「saw <圖數> <media_type> <位元組數>」。
 //   $CLAUDE_CONFIG_DIR/fake-usage.txt 存在時，-p /usage 印這個檔
 //   $CLAUDE_CONFIG_DIR/fake-mode      存在時，內容取代 FAKE_CLAUDE_MODE
 import fs from 'node:fs';
@@ -25,7 +27,21 @@ if (pi >= 0 && args[pi + 1] === '/usage') {
 
 const modeFile = dir ? `${dir}/fake-mode` : '';
 const mode = (modeFile && fs.existsSync(modeFile) ? fs.readFileSync(modeFile, 'utf8').trim() : env.FAKE_CLAUDE_MODE) || 'ok';
-const result = (is_error, text, extra = {}) => process.stdout.write(JSON.stringify({ type: 'result', subtype: is_error ? 'error' : 'success', is_error, result: text, ...extra }));
+const stream = args[args.indexOf('--input-format') + 1] === 'stream-json' && args.includes('--input-format');
+const result = (is_error, text, extra = {}) => {
+  const line = JSON.stringify({ type: 'result', subtype: is_error ? 'error' : 'success', is_error, result: text, ...extra });
+  // stream-json：前面先印幾行別種訊息，result 在最後一行
+  process.stdout.write(stream ? `${JSON.stringify({ type: 'system', subtype: 'init' })}\n${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'x' }] } })}\n${line}\n` : line);
+};
+// stream-json 輸入裡的圖片：回報看到幾張、型別、解碼後幾個位元組
+const sawImages = () => {
+  const imgs = [];
+  for (const l of stdin.split('\n')) {
+    if (!l.trim()) continue;
+    for (const c of JSON.parse(l).message?.content ?? []) if (c.type === 'image') imgs.push(c.source);
+  }
+  return `saw ${imgs.length} ${imgs.map((i) => `${i.media_type} ${Buffer.from(i.data, 'base64').length}`).join(' ')}`.trim();
+};
 
 if (mode === 'quota') {
   result(true, 'Claude AI usage limit reached');
@@ -43,5 +59,5 @@ if (mode === 'quota') {
   setTimeout(() => process.exit(0), Number(env.FAKE_CLAUDE_SLEEP || 5) * 1000);
 } else {
   const extra = args.includes('--json-schema') ? { structured_output: JSON.parse(env.FAKE_CLAUDE_STRUCTURED || '{"ok":true}') } : {};
-  result(false, env.FAKE_CLAUDE_RESPONSE ?? 'hello', extra);
+  result(false, env.FAKE_CLAUDE_RESPONSE ?? (stream ? sawImages() : 'hello'), extra);
 }

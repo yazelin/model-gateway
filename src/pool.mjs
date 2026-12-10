@@ -298,9 +298,10 @@ export async function createPool({ config, db, providers, provider, now = Date.n
 
   // signal（AbortSignal）：等鎖時取消就殺掉等鎖的 flock 回 aborted；已在跑時交給 run（ctx.signal）。
   // provider（預設 agy）與 model 決定候選帳號，見 order()。
-  async function withAccount({ keyClass = 'normal', task, run, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model }) {
+  // prefer：帳號名稱清單，可用的帳號裡這些先試（同 lease，只調順序）
+  async function withAccount({ keyClass = 'normal', task, run, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, prefer = [] }) {
     void task;
-    const o = await order(keyClass, { provider: prov, model });
+    const o = await order(keyClass, { provider: prov, model, prefer });
     if (o.reason) return passReason(o);
     const attempts = [];
     const tried = new Set();

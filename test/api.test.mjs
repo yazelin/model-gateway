@@ -541,3 +541,92 @@ test('沒有 providers 也沒有 provider 時 createApi 仍能建（相容只給
   assert.ok(api.server);
   pool.close();
 });
+
+// 測試用的假圖：只有檔頭加幾個位元組，不是真實圖片
+const PNG_HEAD = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const fakeImg = (head = PNG_HEAD, n = 100) => Buffer.concat([head, Buffer.alloc(n, 7)]).toString('base64');
+const JPG_HEAD = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+const WEBP_HEAD = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0, 0, 0, 0]), Buffer.from('WEBP')]);
+
+test('chat 帶圖派 claude：圖從 stdin 送到 CLI；請求紀錄只寫「附圖 N KB」不存 base64', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  await withLogs(s, async (logs) => {
+    const data = fakeImg(PNG_HEAD, 3000);
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', image: { data, type: 'png' } }));
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.text, `saw 1 image/png ${3008}`);
+    const row = s.db.requests.list()[0];
+    assert.equal(row.ok, 1);
+    assert.match(row.prompt, /^SECRET-PROMPT\n\[附圖 png 3 KB\]$/);
+    assert.ok(!row.prompt.includes(data.slice(0, 40)));
+    for (const [t, head, mt] of [['jpeg', JPG_HEAD, 'image/jpeg'], ['webp', WEBP_HEAD, 'image/webp']]) {
+      const r2 = await post(s, '/v1/chat', chatBody({ model: 'sonnet', image: { data: fakeImg(head, 10), type: t } }));
+      assert.equal(r2.status, 200, t);
+      assert.match(r2.json.text, new RegExp(`^saw 1 ${mt} `));
+    }
+    // 沒帶圖：照舊走一般 json 輸出
+    const r3 = await post(s, '/v1/chat', chatBody({ model: 'sonnet' }));
+    assert.equal(r3.json.text, 'hello');
+    assert.ok(logs.claude().at(-1).args.includes('json'));
+  });
+  await s.stop();
+});
+
+test('chat 帶圖派 agy：400 image_unsupported、不呼叫 agy、記一筆', async () => {
+  const s = await boot({ names: ['a'] });
+  await withLogs(s, async (logs) => {
+    const before = logs.agy().length;
+    const r = await post(s, '/v1/chat', chatBody({ model: 'gemini-x', image: { data: fakeImg(), type: 'png' } }));
+    assert.equal(r.status, 400);
+    assert.deepEqual(r.json, { ok: false, reason: 'image_unsupported' });
+    assert.equal(logs.agy().length, before);
+    const row = s.db.requests.list()[0];
+    assert.equal(row.reason, 'image_unsupported');
+    assert.ok(!row.prompt.includes(fakeImg().slice(0, 20)));
+  });
+  await s.stop();
+});
+
+test('chat 圖片資料不對：400 bad_image／image_too_large，不碰帳號', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  await withLogs(s, async (logs) => {
+    const before = logs.claude().length;
+    const bad = [
+      'not-an-object',
+      { data: fakeImg(), type: 'gif' },
+      { data: fakeImg() },
+      { data: 123, type: 'png' },
+      { data: '', type: 'png' },
+      { data: '這不是base64!!', type: 'png' },
+      { data: fakeImg(JPG_HEAD), type: 'png' }, // 檔頭跟 type 對不上
+      { data: Buffer.from('plain text').toString('base64'), type: 'jpeg' },
+    ];
+    for (const image of bad) {
+      const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', image }));
+      assert.equal(r.status, 400, JSON.stringify(image).slice(0, 60));
+      assert.deepEqual(r.json, { ok: false, reason: 'bad_image' });
+    }
+    const big = await post(s, '/v1/chat', chatBody({ model: 'sonnet', image: { data: fakeImg(PNG_HEAD, 2 * 1024 * 1024), type: 'png' } }));
+    assert.equal(big.status, 400);
+    assert.deepEqual(big.json, { ok: false, reason: 'image_too_large' });
+    assert.equal(logs.claude().length, before);
+    // image: null 當沒帶
+    const ok = await post(s, '/v1/chat', chatBody({ model: 'sonnet', image: null }));
+    assert.equal(ok.status, 200);
+  });
+  await s.stop();
+});
+
+test('chat：prefer 讓指定帳號先跑（兩個方向都測）；格式不對 400', async () => {
+  const s = await boot({ names: [], claudeNames: ['c', 'd'], usage: { c: claudeUsage(0, 0), d: claudeUsage(0, 0) } });
+  for (const want of ['c', 'd', 'c']) {
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', prefer: [want] }));
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.account, want);
+  }
+  for (const prefer of ['c', [1], [''], Array(11).fill('c')]) {
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', prefer }));
+    assert.equal(r.status, 400, JSON.stringify(prefer));
+  }
+  await s.stop();
+});

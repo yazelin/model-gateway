@@ -12,7 +12,7 @@ import * as agy from '../src/providers/agy.mjs';
 import * as claude from '../src/providers/claude.mjs';
 
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs');
-const provider = { ...agy, bin };
+const provider = { ...agy, bin, leanWorkspace: fs.mkdtempSync(path.join(os.tmpdir(), 'api-lean-ws-')) };
 const claudeBin = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-claude.mjs');
 const providers = { agy: provider, claude: { ...claude, bin: claudeBin } };
 const claudeUsage = (fiveUsed, weekUsed) => `Current session: ${fiveUsed}% used\nCurrent week (all models): ${weekUsed}% used\n`;
@@ -837,5 +837,59 @@ test('lease only：只借指定帳號；它借出中就回 busy，不借別的',
   assert.equal(l2.json.reason, 'busy');
   const l3 = await post(s, '/v1/lease', { task: 't', provider: 'claude', only: ['zz'], waitSec: 0 });
   assert.deepEqual([l3.status, l3.json.reason], [400, 'no_account']);
+  await s.stop();
+});
+
+test('lean:true：agy 帶 --agent leanjson、claude 帶 --system-prompt；紀錄只記旗標', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  await withLogs(s, async (logs) => {
+    const r = await post(s, '/v1/chat', chatBody({ lean: true }));
+    assert.equal(r.status, 200);
+    const a = logs.agy().filter((x) => x[0] === '--model').pop();
+    assert.equal(a[a.indexOf('--agent') + 1], 'leanjson');
+    assert.deepEqual(JSON.parse(a[a.indexOf('--settings') + 1]), { trustedWorkspaces: [provider.leanWorkspace] });
+    assert.equal(s.db.requests.list()[0].lean, 1);
+    const c = await post(s, '/v1/chat', chatBody({ model: 'haiku', lean: true }));
+    assert.equal(c.status, 200);
+    const cl = logs.claude().pop();
+    assert.ok(cl.args.includes('--system-prompt') && cl.args.includes('--disable-slash-commands'));
+    assert.equal(s.db.requests.list()[0].lean, 1);
+  });
+  await s.stop();
+});
+
+test('負控制：沒帶 lean 或 lean:false，agy／claude 參數照舊、紀錄 lean 為 0', async () => {
+  const s = await boot({ names: ['a'], claudeNames: ['c'], usage: { c: claudeUsage(0, 0) } });
+  await withLogs(s, async (logs) => {
+    for (const extra of [{}, { lean: false }, { lean: null }]) {
+      assert.equal((await post(s, '/v1/chat', chatBody(extra))).status, 200);
+      const a = logs.agy().filter((x) => x[0] === '--model').pop();
+      assert.deepEqual(a, ['--model', 'm', '--print-timeout', '10s', '--output-format', 'json', '-p', 'SECRET-PROMPT']);
+      assert.equal(s.db.requests.list()[0].lean, 0);
+      assert.equal((await post(s, '/v1/chat', chatBody({ model: 'haiku', ...extra }))).status, 200);
+      const cl = logs.claude().pop();
+      assert.ok(!cl.args.includes('--system-prompt') && !cl.args.includes('--disable-slash-commands'));
+    }
+  });
+  await s.stop();
+});
+
+test('lean 不是布林值回 400 bad_request，不碰帳號', async () => {
+  const s = await boot();
+  await withLogs(s, async (logs) => {
+    for (const lean of ['true', 1, {}]) assert.equal((await post(s, '/v1/chat', chatBody({ lean }))).status, 400);
+    assert.equal(logs.agy().length, 0);
+  });
+  await s.stop();
+});
+
+test('不存內文的金鑰帶 lean：仍不存內文，只記旗標', async () => {
+  const s = await boot();
+  const k = s.db.keys.create('nc', 'normal', null, { noContent: true }).key;
+  assert.equal((await post(s, '/v1/chat', chatBody({ lean: true }), k)).status, 200);
+  const row = s.db.requests.list()[0];
+  assert.equal(row.lean, 1);
+  assert.equal(row.prompt, null);
+  assert.equal(row.response, null);
   await s.stop();
 });

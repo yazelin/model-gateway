@@ -130,14 +130,17 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     }
     const timeoutSec = clamp(body.timeoutSec, 1, MAX_TIMEOUT, DEFAULT_TIMEOUT);
     const waitSec = clamp(body.waitSec, 0, MAX_WAIT, DEFAULT_WAIT);
+    // lean（選填）：true＝純聊天走精簡 agent（agy 不帶預設工具與系統說明、claude 換短系統提示）；只收布林值
+    if (body.lean != null && typeof body.lean !== 'boolean') return send(res, 400, { ok: false, reason: 'bad_request' });
+    const lean = body.lean === true;
     const schema = body.schema == null ? undefined : typeof body.schema === 'string' ? body.schema : JSON.stringify(body.schema);
     const t0 = now();
     const r = await pool.withAccount({
       keyClass: pickClass(id, body), task, waitSec, signal, provider: prov, model, prefer, only, minWeek,
-      run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, ...(image ? { image } : {}), timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }); },
+      run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, ...(image ? { image } : {}), timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal, ...(lean ? { lean: true, leanWorkspace: p.leanWorkspace } : {}) }); },
     });
     const ms = now() - t0;
-    const base = { key_id: id.id, task, provider: prov, kind: 'chat', ms, prompt: logPrompt };
+    const base = { key_id: id.id, task, provider: prov, kind: 'chat', ms, prompt: logPrompt, lean: lean ? 1 : 0 };
     if (r.reason === 'aborted') { logK(id, { ...base, account: r.account, ok: 0, reason: 'aborted' }); return; }
     if (r.ok) {
       logK(id, { ...base, account: r.account, ok: 1, response: r.text });

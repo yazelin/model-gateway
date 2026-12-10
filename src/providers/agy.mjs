@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import path from 'node:path';
 
 // 解析 `agy -p /usage` 的輸出（tab 分隔）。Gemini Models 兩行放最上層（five、week…，挑 Gemini 模型用）；
 // Claude and GPT models 兩行是另一條獨立額度，放在 cg（同樣四個欄位，挑 agy 裡的 claude-／gpt 模型用；沒有這兩行就沒有 cg）。
@@ -46,12 +47,47 @@ export function looksLikeBadModel(text = '') {
 
 const MAX_OUT = 1024 * 1024; // 每個輸出串流最多保留 1 MB（以字元計），超過只留開頭
 
-// 執行 agy。HOME 指到該帳號的家目錄，cwd 固定 /tmp。
+// 精簡模式（lean）：純聊天（文字進、文字或 JSON 出、不需工具）用的自訂 agent。
+// 排除 agy 預設的寫程式系統說明、內建工具與 skills，只留 finish（--json-schema 靠它交結果，拿掉會空轉）。
+// 不繼承 MCP 與個人自訂。實測固定開銷從約 1.6 萬 token 降到約 1,100（docs/agy-overhead-2026-12-10.md）。
+export const LEAN_AGENT_NAME = 'leanjson';
+export const LEAN_AGENT_MD = `---
+name: ${LEAN_AGENT_NAME}
+description: Minimal chat agent with no tools.
+tools: [finish]
+mainAgent: true
+subagent: false
+excludeDefaultComponents: true
+inheritMcp: false
+inheritCustomizations: false
+---
+
+# System Prompt
+Answer the user directly.
+`;
+
+// 建好（或修回）精簡 agent 的工作區：<ws>/.agents/agents/leanjson.md，其他什麼都不放。
+// 內容跟 LEAN_AGENT_MD 不同就覆寫。回傳 ws。
+export function ensureLeanWorkspace(ws) {
+  const dir = path.join(ws, '.agents', 'agents');
+  const file = path.join(dir, `${LEAN_AGENT_NAME}.md`);
+  let cur = null;
+  try { cur = fs.readFileSync(file, 'utf8'); } catch { /* 還沒有 */ }
+  if (cur !== LEAN_AGENT_MD) {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmp, LEAN_AGENT_MD);
+    fs.renameSync(tmp, file);
+  }
+  return ws;
+}
+
+// 執行 agy。HOME 指到該帳號的家目錄，cwd 預設 /tmp（精簡模式改成工作區）。
 // 逾時先對整個程序群組送 SIGTERM，killMs 後再 SIGKILL。程序結束（或逾時）後再等 graceMs，
 // 管線還沒關（孫程序脫離群組握著管線）就強制關閉管線並回傳，不會永遠卡住。
 // signal（AbortSignal）取消時跟逾時一樣殺掉整個程序群組，回傳 aborted:true。
 // env 併進子程序環境；input 有給就用 pipe 寫進 stdin 後關閉，沒給維持 ignore。
-export function runAgy({ bin = 'agy', home, args = [], timeoutMs = 240000, graceMs = 2000, killMs = 2000, signal, env: extraEnv, input }) {
+export function runAgy({ bin = 'agy', home, cwd = '/tmp', args = [], timeoutMs = 240000, graceMs = 2000, killMs = 2000, signal, env: extraEnv, input }) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     if (signal?.aborted) {
@@ -61,7 +97,7 @@ export function runAgy({ bin = 'agy', home, args = [], timeoutMs = 240000, grace
     const env = { ...process.env, ...(extraEnv || {}) };
     if (home) env.HOME = home;
     const hasInput = input !== undefined && input !== null;
-    const child = spawn(bin, args, { cwd: '/tmp', env, detached: true, stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { cwd, env, detached: true, stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     if (hasInput) {
       child.stdin.on('error', () => { /* 子程序沒讀完就結束：忽略 EPIPE */ });
       child.stdin.end(input);
@@ -200,9 +236,15 @@ export function parseLooseJson(text) {
   return { ok: false };
 }
 
-export async function chat({ bin = 'agy', home, model, prompt, schema, image, timeoutSec = 180, timeoutMs, mcpOff = [], mcpStateFile, graceMs, killMs, signal }) {
+// lean:true 走精簡 agent（leanWorkspace 必填，沒設回 error lean_unconfigured、不呼叫模型）；沒帶或 false 跟舊版完全一樣。
+export async function chat({ bin = 'agy', home, model, prompt, schema, image, timeoutSec = 180, timeoutMs, mcpOff = [], mcpStateFile, graceMs, killMs, signal, lean = false, leanWorkspace }) {
   // agy 不支援讀圖：api 已先回 400 image_unsupported，這裡再擋一次，不把圖靜默丟掉
   if (image) return { ok: false, reason: 'error', detail: 'image_unsupported' };
+  if (lean === true) {
+    if (!leanWorkspace) return { ok: false, reason: 'error', detail: 'lean_unconfigured' };
+    try { ensureLeanWorkspace(leanWorkspace); } catch { return { ok: false, reason: 'error', detail: 'lean_unconfigured' }; }
+  }
+  const leanWs = lean === true ? leanWorkspace : null;
   const deadline = Date.now() + (timeoutMs ?? (timeoutSec + 60) * 1000);
   const left = (floor = 1000) => Math.max(floor, deadline - Date.now());
   const opt = { bin, home, graceMs, killMs };
@@ -242,7 +284,7 @@ export async function chat({ bin = 'agy', home, model, prompt, schema, image, ti
     }
     const res = signal?.aborted
       ? { ok: false, reason: 'aborted', detail: 'aborted' }
-      : await callModel({ ...opt, model, prompt, schema, timeoutSec, timeoutMs: left(), signal });
+      : await callModel({ ...opt, model, prompt, schema, timeoutSec, timeoutMs: left(), signal, leanWs });
     restoreFailed = await restore();
     disabled.length = 0;
     return withRestore(res);
@@ -251,11 +293,13 @@ export async function chat({ bin = 'agy', home, model, prompt, schema, image, ti
   }
 }
 
-async function callModel({ bin, home, model, prompt, schema, timeoutSec, timeoutMs, graceMs, killMs, signal }) {
+async function callModel({ bin, home, model, prompt, schema, timeoutSec, timeoutMs, graceMs, killMs, signal, leanWs }) {
   const args = ['--model', model, '--print-timeout', `${timeoutSec}s`, '--output-format', 'json'];
+  // 精簡模式：指定自訂 agent，並只對這次呼叫信任工作區（不改帳號的 settings.json；沒信任時 agy 找不到這個 agent）
+  if (leanWs) args.push('--agent', LEAN_AGENT_NAME, '--settings', JSON.stringify({ trustedWorkspaces: [leanWs] }));
   if (schema) args.push('--json-schema', schema);
   args.push('-p', prompt);
-  const r = await runAgy({ bin, home, args, timeoutMs, graceMs, killMs, signal });
+  const r = await runAgy({ bin, home, args, timeoutMs, graceMs, killMs, signal, ...(leanWs ? { cwd: leanWs } : {}) });
   const priv = r.stderr.slice(0, 300);
   if (r.aborted) return { ok: false, reason: 'aborted', detail: 'aborted' };
   if (r.spawnError) return { ok: false, reason: 'error', detail: 'spawn_error', privateDetail: priv };

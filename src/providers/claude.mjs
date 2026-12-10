@@ -102,9 +102,11 @@ const accountEnv = (home) => ({
 // image（選填）：{ data: base64 字串, mediaType: 'image/png'|'image/jpeg'|'image/webp' }，由 api 驗過。
 // 帶圖時改用 stream-json：圖跟提示包成一則使用者訊息從 stdin 送進去，工具照樣全關（不開 Read、不寫暫存檔）；
 // 輸出是一行一個 JSON，取最後一行 type 為 result 的那行，欄位跟 json 輸出相同。
-export async function chat({ bin = 'claude', home, model, prompt, schema, image, timeoutSec = 180, timeoutMs, signal, graceMs, killMs }) {
+// lean:true（純聊天）：換掉 Claude Code 預設的系統提示、關掉斜線指令，固定開銷約 2,957 → 564 token；工具本來就全關。
+export async function chat({ bin = 'claude', home, model, prompt, schema, image, timeoutSec = 180, timeoutMs, signal, graceMs, killMs, lean = false }) {
   const io = image ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json'];
-  const args = ['-p', '--model', model, ...io, ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence', '--strict-mcp-config'];
+  const args = ['-p', '--model', model, ...io, ...(schema ? ['--json-schema', schema] : []), '--tools', '', '--no-session-persistence', '--strict-mcp-config',
+    ...(lean === true ? ['--system-prompt', 'Answer the user directly.', '--disable-slash-commands'] : [])];
   const input = image ? `${JSON.stringify({ type: 'user', message: { role: 'user', content: [
     { type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } },
     { type: 'text', text: prompt },

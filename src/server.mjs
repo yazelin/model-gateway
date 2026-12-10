@@ -6,10 +6,13 @@ import { createPool } from './pool.mjs';
 import { createApi } from './api.mjs';
 import * as agy from './providers/agy.mjs';
 import * as claude from './providers/claude.mjs';
+import path from 'node:path';
 
 const config = loadConfig();
 const db = openDb(config.dataDir, { retentionDays: config.retentionDays });
-const providers = { agy: { ...agy }, claude: { ...claude, bin: config.claudeBin } };
+// 精簡模式（lean）的 agy 工作區：只放一份 agent 檔的空資料夾，啟動時建好
+const leanWorkspace = agy.ensureLeanWorkspace(config.leanWorkspace ?? path.join(path.resolve(config.dataDir), 'lean-ws'));
+const providers = { agy: { ...agy, leanWorkspace }, claude: { ...claude, bin: config.claudeBin } };
 const pool = await createPool({ config, db, providers, autoSweep: false, autoRefresh: true });
 const api = createApi({ config, db, pool, providers });
 

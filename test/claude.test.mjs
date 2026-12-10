@@ -271,3 +271,19 @@ test('chat 帶圖：quota、badmodel 照樣分類；stream 輸出沒有 result �
   const j = await run('badjson');
   assert.equal(j.reason, 'bad_output');
 });
+
+test('chat lean：加 --system-prompt 與 --disable-slash-commands，工具仍全關；負控制：不帶 lean 參數不變', async () => {
+  const home = tmp(), log = path.join(tmp(), 'log');
+  await withEnv({ FAKE_CLAUDE_LOG: log }, async () => {
+    assert.equal((await chat({ bin, home, model: 'sonnet', prompt: 'p', lean: true })).ok, true);
+    await chat({ bin, home, model: 'sonnet', prompt: 'p', lean: false });
+    await chat({ bin, home, model: 'sonnet', prompt: 'p' });
+  });
+  const [lean, off, none] = logLines(log);
+  assert.deepEqual(lean.args, ['-p', '--model', 'sonnet', '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
+    '--system-prompt', 'Answer the user directly.', '--disable-slash-commands']);
+  const old = ['-p', '--model', 'sonnet', '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config'];
+  assert.deepEqual(off.args, old);
+  assert.deepEqual(none.args, old);
+  assert.equal(lean.stdin, 'p');
+});

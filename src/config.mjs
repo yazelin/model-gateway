@@ -49,6 +49,8 @@ export function loadConfig(path = process.env.GATEWAY_CONFIG || './config.json')
     blockedModels: blockedModels(raw.blockedModels),
     retentionDays: raw.retentionDays ?? 7,
     dataDir: raw.dataDir ?? './data',
+    // 精簡模式（lean）的 agy 工作區（絕對路徑）；沒寫＝dataDir 底下的 lean-ws
+    leanWorkspace: raw.leanWorkspace ?? null,
     // withAccount 等一把鎖最多幾秒，等不到就換下一個帳號
     lockWaitSec: raw.lockWaitSec ?? 60,
     // 借出帳號前先確認還留得下一個別的帳號能代跑文字呼叫（只有明確設 true 才開）

@@ -408,3 +408,77 @@ test('fetchUsage：跑 -p /usage 並解析；結束碼非 0 回 undefined', asyn
   await withEnv({ FAKE_AGY_USAGE: '' }, async () => assert.equal(await fetchUsage({ bin, home: tmp() }), undefined));
   assert.equal(await fetchUsage({ bin: 'false', home: tmp() }), undefined);
 });
+
+// ── 精簡模式（lean）：純聊天不帶 agy 預設的寫程式系統說明與工具 ──
+import { LEAN_AGENT_NAME, LEAN_AGENT_MD, ensureLeanWorkspace } from '../src/providers/agy.mjs';
+
+const lastLine = (f) => fs.readFileSync(f, 'utf8').trim().split('\n').pop();
+
+test('ensureLeanWorkspace：建出 .agents/agents/leanjson.md，工具只有 finish、排除預設元件；重跑不變', () => {
+  const ws = path.join(tmp(), 'lean-ws');
+  assert.equal(ensureLeanWorkspace(ws), ws);
+  const f = path.join(ws, '.agents', 'agents', `${LEAN_AGENT_NAME}.md`);
+  const md = fs.readFileSync(f, 'utf8');
+  assert.equal(md, LEAN_AGENT_MD);
+  assert.match(md, /^tools: \[finish\]$/m);
+  assert.match(md, /^excludeDefaultComponents: true$/m);
+  assert.match(md, /^inheritMcp: false$/m);
+  assert.match(md, /^inheritCustomizations: false$/m);
+  // 負控制：不給任何讀寫檔、shell、網路工具
+  assert.doesNotMatch(md, /run_command|edit_file|read_file|write_file|web|browser|shell/i);
+  // 工作區裡除了 agent 檔沒有別的檔案
+  assert.deepEqual(fs.readdirSync(ws), ['.agents']);
+  fs.writeFileSync(f, '被改掉');
+  ensureLeanWorkspace(ws);
+  assert.equal(fs.readFileSync(f, 'utf8'), LEAN_AGENT_MD, '內容被改會寫回');
+});
+
+test('chat lean：參數多 --agent leanjson 與只信任工作區的 --settings，cwd 是工作區', async () => {
+  const d = tmp(), log = path.join(d, 'log'), cwdLog = path.join(d, 'cwd');
+  const ws = path.join(d, 'lean-ws');
+  const schema = '{"type":"object"}';
+  await withEnv({ FAKE_AGY_LOG: log, FAKE_AGY_CWD_LOG: cwdLog, FAKE_AGY_RESPONSE: '{"a":1}' }, async () => {
+    const r = await chat({ bin, home: tmp(), model: 'm1', prompt: 'hi', schema, timeoutSec: 10, lean: true, leanWorkspace: ws });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.json, { a: 1 });
+  });
+  assert.deepEqual(JSON.parse(lastLine(log)), ['--model', 'm1', '--print-timeout', '10s', '--output-format', 'json',
+    '--agent', 'leanjson', '--settings', JSON.stringify({ trustedWorkspaces: [ws] }), '--json-schema', schema, '-p', 'hi']);
+  assert.equal(fs.realpathSync(lastLine(cwdLog)), fs.realpathSync(ws));
+  assert.ok(fs.existsSync(path.join(ws, '.agents', 'agents', 'leanjson.md')), '呼叫時自動建好 agent 檔');
+});
+
+test('chat 負控制：沒帶 lean（或 lean:false）時參數與舊版完全相同、cwd 是 /tmp，不建工作區', async () => {
+  const d = tmp(), log = path.join(d, 'log'), cwdLog = path.join(d, 'cwd');
+  const ws = path.join(d, 'lean-ws');
+  await withEnv({ FAKE_AGY_LOG: log, FAKE_AGY_CWD_LOG: cwdLog }, async () => {
+    for (const lean of [undefined, false]) {
+      await chat({ bin, home: tmp(), model: 'm1', prompt: 'hi', timeoutSec: 10, lean, leanWorkspace: ws });
+      assert.deepEqual(JSON.parse(lastLine(log)), ['--model', 'm1', '--print-timeout', '10s', '--output-format', 'json', '-p', 'hi']);
+      assert.equal(fs.realpathSync(lastLine(cwdLog)), fs.realpathSync('/tmp'));
+    }
+  });
+  assert.ok(!fs.existsSync(ws));
+});
+
+test('chat lean 但沒設工作區：回 error lean_unconfigured，不呼叫模型', async () => {
+  const log = path.join(tmp(), 'log');
+  await withEnv({ FAKE_AGY_LOG: log }, async () => {
+    const r = await chat({ bin, home: tmp(), model: 'm1', prompt: 'hi', timeoutSec: 10, lean: true });
+    assert.equal(r.ok, false);
+    assert.equal(r.detail, 'lean_unconfigured');
+  });
+  assert.ok(!fs.existsSync(log));
+});
+
+test('chat lean：MCP 關開照舊（行為不變）', async () => {
+  const d = tmp(), log = path.join(d, 'log'), st = path.join(d, 'mcp.json');
+  fs.writeFileSync(st, JSON.stringify({ s1: 'enabled' }));
+  await withEnv({ FAKE_AGY_LOG: log, FAKE_AGY_MCP_STATE: st }, async () => {
+    const r = await chat({ bin, home: tmp(), model: 'm', prompt: 'x', timeoutSec: 10, mcpOff: ['s1'], mcpStateFile: path.join(d, 'sf'), lean: true, leanWorkspace: path.join(d, 'ws') });
+    assert.equal(r.ok, true);
+  });
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(calls.filter((c) => c[0] === 'mcp').map((c) => c.slice(1).join(' ')), ['list', 'disable s1', 'enable s1']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(st, 'utf8')), { s1: 'enabled' });
+});

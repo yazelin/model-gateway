@@ -15,6 +15,8 @@ import { spawn } from 'node:child_process';
 const env = process.env;
 const args = process.argv.slice(2);
 if (env.FAKE_AGY_LOG) fs.appendFileSync(env.FAKE_AGY_LOG, JSON.stringify(args) + '\n');
+//   FAKE_AGY_CWD_LOG 每次呼叫把工作目錄附加一行到此檔
+if (env.FAKE_AGY_CWD_LOG) fs.appendFileSync(env.FAKE_AGY_CWD_LOG, process.cwd() + '\n');
 
 const conc = (d) => {
   if (!env.FAKE_AGY_CONC) return;

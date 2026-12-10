@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS requests (
   ok INTEGER,
   reason TEXT,
   prompt TEXT,
-  response TEXT
+  response TEXT,
+  lean INTEGER
 );
 CREATE INDEX IF NOT EXISTS requests_at ON requests(at);
 CREATE TABLE IF NOT EXISTS leases (
@@ -79,6 +80,10 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     // 舊資料庫的 api_keys 沒有 no_content 欄位：補上（預設 0＝照常存內文）
     if (!db.prepare('PRAGMA table_info(api_keys)').all().some((c) => c.name === 'no_content')) {
       db.exec('ALTER TABLE api_keys ADD COLUMN no_content INTEGER DEFAULT 0');
+    }
+    // 舊資料庫的 requests 沒有 lean 欄位：補上（只記這次是否走精簡模式，不記內文）
+    if (!db.prepare('PRAGMA table_info(requests)').all().some((c) => c.name === 'lean')) {
+      db.exec('ALTER TABLE requests ADD COLUMN lean INTEGER');
     }
     db.exec('PRAGMA wal_checkpoint(PASSIVE)');
   } finally {
@@ -148,10 +153,10 @@ export function openDb(dir, { retentionDays = 7, now = Date.now } = {}) {
     add(r) {
       const at = r.at ?? now();
       this.purge();
-      const res = db.prepare(`INSERT INTO requests (at, key_id, task, provider, account, kind, ms, ok, reason, prompt, response)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      const res = db.prepare(`INSERT INTO requests (at, key_id, task, provider, account, kind, ms, ok, reason, prompt, response, lean)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(at, r.key_id ?? null, r.task ?? null, r.provider ?? null, r.account ?? null, r.kind ?? null,
-          r.ms ?? null, r.ok ?? null, r.reason ?? null, r.prompt ?? null, r.response ?? null);
+          r.ms ?? null, r.ok ?? null, r.reason ?? null, r.prompt ?? null, r.response ?? null, r.lean ?? null);
       return Number(res.lastInsertRowid);
     },
     // 某時間之後各金鑰的請求數（不含 report），只用 COUNT，不讀提示與回應

@@ -157,7 +157,7 @@ export function accountsPage({ base, csrf, status, labels, colors, thresholds })
 const kindName = { chat: '代跑', lease: '借出', report: '回報' };
 
 export function requestsPage({ rows, keys, labels, tz }) {
-  const body = rows.map((r) => `<tr><td class="nowrap">${esc(fmtShort(r.at, tz))}</td><td>${keyLabel(r.key_id, keys)}</td><td>${esc(kindName[r.kind] ?? r.kind ?? '')}</td><td>${esc(r.task)}</td><td>${acct(r.account, labels)}</td><td class="num">${r.ms == null ? '—' : `${n(r.ms)} 毫秒`}</td>
+  const body = rows.map((r) => `<tr><td class="nowrap">${esc(fmtShort(r.at, tz))}</td><td>${keyLabel(r.key_id, keys)}</td><td>${esc(kindName[r.kind] ?? r.kind ?? '')}${r.lean ? ' <span class="chip chip-mute">精簡</span>' : ''}</td><td>${esc(r.task)}</td><td>${acct(r.account, labels)}</td><td class="num">${r.ms == null ? '—' : `${n(r.ms)} 毫秒`}</td>
 <td>${r.ok ? '<span class="chip chip-ok">成功</span>' : `<span class="chip chip-fail">失敗</span> <span class="muted">${esc(r.reason)}</span>`}</td>
 <td>${r.prompt != null || r.response != null ? `<details><summary>展開</summary><span class="detail-label">提示</span><pre>${esc(r.prompt)}</pre><span class="detail-label">回應</span><pre>${esc(r.response)}</pre></details>` : '<span class="muted">—</span>'}</td></tr>`).join('');
   return `<section><div class="section-title"><h2>最近 ${rows.length} 筆</h2><span>最多顯示 200 筆，保留期限內；點「展開」看提示與回應</span></div>

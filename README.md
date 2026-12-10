@@ -73,6 +73,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 | `thresholds.reserveWeek` | 週剩餘百分比低於此值的帳號只給 `priority` 金鑰用 | `20` |
 | `retentionDays` | 請求紀錄保留天數，過期自動刪 | `7` |
 | `dataDir` | 資料庫與暫存狀態資料夾（要可寫），資料庫檔權限 600；容器部署請填 `/app/data`，與 compose 掛載一致 | `./data` |
+| `leanWorkspace` | 精簡模式（`lean`）agy 的工作區（絕對路徑），啟動時自動建好 `.agents/agents/leanjson.md`，其他什麼都不放；所有 agy 帳號共用 | `dataDir` 底下的 `lean-ws` |
 | `lockWaitSec` | 代跑時等一把鎖最多幾秒，等不到換下一個帳號 | `60` |
 | `keepOneForChat` | `true` 時，借出（`/v1/lease`，含 `priority` 金鑰）只在「借出後還留著至少一個別的啟用帳號能代跑文字呼叫」時才成功。能代跑＝不在冷卻、沒被借出、五小時剩餘不低於 `min5h`（或未知）、週額度大於 0（或未知）；只看同一個供應商的帳號，而且額度還沒進快取的帳號當作「不知道」、不算能代跑（閘道不會為了知道而去查它）；只是正在代跑一次短呼叫的帳號算能代跑。不符合就回 429 `busy`，帶 `why: "keep_for_chat"` 與 `retryAt`（別的帳號最早恢復的時間：借據到期、冷卻結束或額度重置；不知道就 60 秒後） | `false` |
 | `publicPrefix` | 放在反向代理子路徑時填，例如 `/gateway`（只接受 `/` 開頭、每段限英數與 `._~-`，不合法拒絕啟動）；所有連結、表單、轉址與 cookie 路徑都帶這個前綴，cookie 加 Secure | 空字串 |
@@ -128,6 +129,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 - 照 `model` 決定供應商：`haiku`、`sonnet`、`opus` 與 `claude-` 開頭的名稱派給 claude 帳號，其他名稱派給 agy 帳號。封鎖的模型（含 `fable` 各種寫法與 `blockedModels`）先被擋掉，不會走到這一步。請求紀錄的 provider 欄位記實際用的供應商。
 - `provider`（選填）：`agy` 或 `claude`，蓋過上一條照名稱的分流，其他值回 400 `bad_request`。用途是 agy 裡也有的 Claude 模型（例如 `claude-sonnet-5-5-low`）：不帶會派給 claude 帳號，帶 `"provider": "agy"` 才走 agy 帳號。不帶跟以前完全一樣。
 - `respectReserve`（選填）：只有 `true` 才算。`priority` 金鑰這一次也照週保留線（`thresholds.reserveWeek`）排除帳號，而且全被排除時不硬用，回 429 `reserve`（或 `unavailable`），等於這一次挑帳號時當成 `normal`。給「可以晚一點、或有別的備援」的呼叫用，把保留線以下的額度留給真正急的 `priority` 呼叫。不帶或 `false` 跟以前一樣；全域門檻數字不變。
+- `lean`（選填，布林值，其他型別回 400 `bad_request`）：`true`＝純聊天（文字進、文字或 JSON 出、不需工具），走精簡模式省 token。agy 改用自訂 agent `leanjson`（`excludeDefaultComponents: true`、工具只留 `finish`、不繼承 MCP 與個人自訂），工作目錄是只放這份 agent 檔的空資料夾（`leanWorkspace`），並用 `--settings` 只在這次呼叫信任它（不改帳號的 settings.json）；固定開銷約 1.6 萬 → 1,100 token，`schema` 照常可用。claude 加 `--system-prompt "Answer the user directly." --disable-slash-commands`（工具本來就全關），約 3,000 → 560 token。要讀寫檔、跑指令的呼叫不要帶。不帶或 `false` 跟以前完全一樣。挑帳號、冷卻、用量與「不存內文」都不受影響；請求紀錄的 `lean` 欄只記這次有沒有帶（管理頁標「精簡」）。量測見 `docs/agy-overhead-2026-12-10.md`。
 - `minWeek`（選填）：0 到 100 的整數，週剩餘低於它的帳號不算候選（額度未知的不擋），`priority` 也不硬用；全被擋回 429 `{ "reason": "reserve", "why": "min_week" }`。其他格式回 400 `bad_request`。不帶等於 0。
 - **agy 帳號有兩條獨立額度**：`agy -p /usage` 的 `Gemini Models` 與 `Claude and GPT models`。agy 帳號跑 `claude-`、`gpt` 開頭的模型時，五小時門檻、週保留線、`minWeek` 都看 `Claude and GPT models` 那條；撞額度的冷卻也分開記（Gemini 記在帳號名稱，Claude／GPT 記在 `帳號名:cg`），Gemini 用光不會擋到 agy 裡的 Claude，反過來也一樣。agy 裡的 Claude 模型帶 `schema` 時，結果取 agy 輸出的 `structured_output`。挑帳號的順序也分開：Gemini 照舊週重置早的先用；Claude／GPT 那條照剩餘額度排（五小時與每週取較低者，剩得多的先用），讓幾個帳號輪流扛（亞澤 12-10：a 的 Claude 額度 40 分鐘用掉一半、b 幾乎沒動）。
 

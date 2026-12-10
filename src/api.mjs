@@ -4,7 +4,34 @@ import http from 'node:http';
 import { createAdmin } from './admin.mjs';
 import { isBlocked, providerOf } from './models.mjs';
 
-const MAX_BODY = 1024 * 1024; // 請求本體上限 1 MB
+const MAX_BODY = 1024 * 1024; // 請求本體上限 1 MB（/v1/chat 另見 MAX_CHAT_BODY）
+const MAX_PROMPT = 1024 * 1024; // 提示最多 1 MB 字元
+const MAX_IMAGE = 2 * 1024 * 1024; // 附圖解碼後最多 2 MB
+const MAX_CHAT_BODY = 4 * 1024 * 1024; // /v1/chat 可帶圖：2 MB 圖的 base64 約 2.7 MB，加提示留餘裕
+// 附圖型別白名單：檔頭要對得上，不信呼叫端說的型別
+const IMAGE_TYPES = {
+  png: { mediaType: 'image/png', ok: (b) => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  jpeg: { mediaType: 'image/jpeg', ok: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  webp: { mediaType: 'image/webp', ok: (b) => b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP' },
+};
+const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+// 驗 /v1/chat 的 image 欄位：沒帶（undefined／null）回 { none:true }；
+// 好的回 { image: { data, mediaType }, type, bytes }；壞的回 { reason: 'bad_image'|'image_too_large' }
+export function parseImage(v) {
+  if (v === undefined || v === null) return { none: true };
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return { reason: 'bad_image' };
+  const t = typeof v.type === 'string' ? v.type.trim().toLowerCase() : '';
+  const spec = IMAGE_TYPES[t === 'jpg' ? 'jpeg' : t];
+  if (!spec || typeof v.data !== 'string' || !v.data) return { reason: 'bad_image' };
+  const data = v.data.replace(/\s+/g, '');
+  if (data.length > Math.ceil(MAX_IMAGE / 3) * 4 + 4) return { reason: 'image_too_large' };
+  if (data.length % 4 !== 0 || !B64.test(data)) return { reason: 'bad_image' };
+  const buf = Buffer.from(data, 'base64');
+  if (buf.length > MAX_IMAGE) return { reason: 'image_too_large' };
+  if (!spec.ok(buf)) return { reason: 'bad_image' };
+  return { image: { data, mediaType: spec.mediaType }, type: t === 'jpg' ? 'jpeg' : t, bytes: buf.length };
+}
 const DEFAULT_WAIT = 60;
 const MAX_WAIT = 120;
 const DEFAULT_TIMEOUT = 180;
@@ -28,14 +55,14 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
   }
 
   // 讀 JSON 本體；超過 1 MB 回 'too_large'，壞 JSON 回 'bad_json'，空本體視為 {}
-  function readBody(req) {
+  function readBody(req, max = MAX_BODY) {
     return new Promise((resolve) => {
       const chunks = [];
       let size = 0, over = false;
       req.on('data', (c) => {
         size += c.length;
         if (over) return;
-        if (size > MAX_BODY) { over = true; chunks.length = 0; resolve({ error: 'too_large' }); return; }
+        if (size > max) { over = true; chunks.length = 0; resolve({ error: 'too_large' }); return; }
         chunks.push(c);
       });
       req.on('end', () => {
@@ -67,24 +94,38 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
 
   async function chat(req, res, id, body, signal) {
     const { prompt, model } = body;
+    if (typeof prompt === 'string' && prompt.length > MAX_PROMPT) { res.setHeader('connection', 'close'); return send(res, 413, { ok: false, reason: 'too_large' }); }
     if (typeof prompt !== 'string' || !prompt || typeof model !== 'string' || !model.trim()) return send(res, 400, { ok: false, reason: 'bad_request' });
     const task = str(body.task) ?? 'chat';
+    // 附圖：先驗資料，壞的直接 400、不碰帳號；請求紀錄只寫「附圖 型別 N KB」，不存 base64
+    const img = parseImage(body.image);
+    if (img.reason) return send(res, 400, { ok: false, reason: img.reason });
+    const image = img.image;
+    const logPrompt = image ? `${prompt}\n[附圖 ${img.type} ${Math.max(1, Math.round(img.bytes / 1024))} KB]` : prompt;
+    // prefer：帳號名稱清單（最多 10 個非空字串），只調順序，同 /v1/lease
+    const prefer = body.prefer === undefined || body.prefer === null ? [] : body.prefer;
+    if (!Array.isArray(prefer) || prefer.length > 10 || prefer.some((n) => typeof n !== 'string' || !n.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
     // 封鎖的模型（含 fable 各種寫法）在決定供應商之前就擋掉：記一筆，不碰帳號池
     if (isBlocked(model, blockedExtra)) {
-      logK(id, { key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt });
+      logK(id, { key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt: logPrompt });
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
     const prov = providerOf(model);
+    // 只有 claude 讀得了圖；agy 回清楚的錯誤，不把圖靜默丟掉
+    if (image && prov !== 'claude') {
+      logK(id, { key_id: id.id, task, provider: prov, kind: 'chat', ms: 0, ok: 0, reason: 'image_unsupported', prompt: logPrompt });
+      return send(res, 400, { ok: false, reason: 'image_unsupported' });
+    }
     const timeoutSec = clamp(body.timeoutSec, 1, MAX_TIMEOUT, DEFAULT_TIMEOUT);
     const waitSec = clamp(body.waitSec, 0, MAX_WAIT, DEFAULT_WAIT);
     const schema = body.schema == null ? undefined : typeof body.schema === 'string' ? body.schema : JSON.stringify(body.schema);
     const t0 = now();
     const r = await pool.withAccount({
-      keyClass: id.class, task, waitSec, signal, provider: prov, model,
-      run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }); },
+      keyClass: id.class, task, waitSec, signal, provider: prov, model, prefer,
+      run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, ...(image ? { image } : {}), timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }); },
     });
     const ms = now() - t0;
-    const base = { key_id: id.id, task, provider: prov, kind: 'chat', ms, prompt };
+    const base = { key_id: id.id, task, provider: prov, kind: 'chat', ms, prompt: logPrompt };
     if (r.reason === 'aborted') { logK(id, { ...base, account: r.account, ok: 0, reason: 'aborted' }); return; }
     if (r.ok) {
       logK(id, { ...base, account: r.account, ok: 1, response: r.text });
@@ -204,7 +245,7 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
       const known = req.method === 'POST' && (p === '/v1/chat' || p === '/v1/lease' || p === '/v1/usage/report' || ret);
       if (!known) return send(res, 404, { ok: false, reason: 'not_found' });
 
-      const b = await readBody(req);
+      const b = await readBody(req, p === '/v1/chat' ? MAX_CHAT_BODY : MAX_BODY);
       if (b.error === 'aborted') return;
       if (b.error === 'too_large') { res.setHeader('connection', 'close'); return send(res, 413, { ok: false, reason: 'too_large' }); }
       if (b.error) return send(res, 400, { ok: false, reason: 'bad_json' });

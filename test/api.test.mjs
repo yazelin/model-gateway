@@ -239,6 +239,31 @@ test('冷卻分家族：Gemini 撞額度的冷卻不擋 agy 的 Claude 模型；
   } finally { await q.stop(); }
 });
 
+// 亞澤 12-10：a 的 Claude/GPT 40 分鐘 100%→48%、b 幾乎沒用。cg 家族照剩餘額度（五小時與每週較低者）排，剩多的先用
+const usageCg = (gWeek, gWeekReset, cFive, cWeek, cWeekReset, t0) => [
+  usageText(90, gWeek, t0 + 3600e3, gWeekReset),
+  `Claude and GPT models\tWeekly Limit Remaining\t${cWeek}%\t${new Date(cWeekReset).toISOString()}`,
+  `Claude and GPT models\tFive Hour Limit Remaining\t${cFive}%\t`,
+].join('\n');
+test('cg 家族照剩餘額度排序（剩多的先用）；負控制：Gemini 家族照舊週重置早的先', async () => {
+  const t0 = Date.now();
+  // a：週重置較早、cg 五小時剩 48；b：週重置較晚、cg 剩 96／92
+  const usage = { a: usageCg(60, t0 + 2 * 86400e3, 48, 54, t0 + 2 * 86400e3, t0), b: usageCg(60, t0 + 5 * 86400e3, 96, 92, t0 + 5 * 86400e3, t0) };
+  const s = await boot({ names: ['a', 'b'], usage });
+  try {
+    const c = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy' }) });
+    assert.equal(c.status, 200); assert.equal(c.json.account, 'b', 'cg 剩多的 b 先用');
+    const g = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody() });
+    assert.equal(g.status, 200); assert.equal(g.json.account, 'a', 'Gemini 照舊週重置早的 a 先');
+  } finally { await s.stop(); }
+  // 五小時與每週取較低者：a 週剩 95 但五小時剩 30 → 仍是 b（剩 60）先
+  const s2 = await boot({ names: ['a', 'b'], usage: { a: usageCg(60, t0 + 2 * 86400e3, 30, 95, t0 + 2 * 86400e3, t0), b: usageCg(60, t0 + 5 * 86400e3, 60, 70, t0 + 5 * 86400e3, t0) } });
+  try {
+    const c = await s2.call('/v1/chat', { method: 'POST', key: s2.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy' }) });
+    assert.equal(c.json.account, 'b');
+  } finally { await s2.stop(); }
+});
+
 test('/v1/accounts 附 Claude and GPT 那條額度（cgFive、cgWeek）', async () => {
   const t0 = Date.now();
   const s = await boot({ usage: { a: usageBoth(90, 1, 94, t0) } });

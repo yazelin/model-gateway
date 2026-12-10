@@ -3,24 +3,30 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-// 解析 `agy -p /usage` 的輸出，只讀 Gemini Models 兩行（tab 分隔）。
-// 兩行都解析不了回 undefined（挑帳號時視為可用）；只解析到一行，另一半為 null。
+// 解析 `agy -p /usage` 的輸出（tab 分隔）。Gemini Models 兩行放最上層（five、week…，挑 Gemini 模型用）；
+// Claude and GPT models 兩行是另一條獨立額度，放在 cg（同樣四個欄位，挑 agy 裡的 claude-／gpt 模型用；沒有這兩行就沒有 cg）。
+// Gemini 兩行都解析不了回 undefined（挑帳號時視為可用）；只解析到一行，另一半為 null。
+const USAGE_GROUP = { 'Gemini Models': 'main', 'Claude and GPT models': 'cg' };
 export function parseUsage(text) {
   const out = { five: null, week: null, fiveReset: null, weekReset: null };
-  let found = false;
+  const cg = { five: null, week: null, fiveReset: null, weekReset: null };
+  let found = false, cgSeen = false;
   for (const line of String(text ?? '').split(/\r?\n/)) {
     const [model, label, pct, reset] = line.split('\t').map((s) => s.trim());
-    if (model !== 'Gemini Models') continue;
+    const group = USAGE_GROUP[model];
+    if (!group) continue;
     const key = label === 'Five Hour Limit Remaining' ? 'five' : label === 'Weekly Limit Remaining' ? 'week' : null;
     if (!key) continue;
+    if (group === 'cg') cgSeen = true;
     const m = /^(\d+(?:\.\d+)?)%$/.exec(pct ?? '');
     if (!m) continue;
-    out[key] = Number(m[1]);
+    const dst = group === 'cg' ? cg : out;
+    dst[key] = Number(m[1]);
     const t = Date.parse(reset ?? '');
-    out[key + 'Reset'] = Number.isNaN(t) ? null : t;
-    found = true;
+    dst[key + 'Reset'] = Number.isNaN(t) ? null : t;
+    if (group === 'main') found = true;
   }
-  return found ? out : undefined;
+  return found ? { ...out, ...(cgSeen ? { cg } : {}) } : undefined;
 }
 
 // 判斷是不是額度錯誤。起點是某個呼叫端自己寫的 looksLikeQuotaError，
@@ -266,6 +272,8 @@ async function callModel({ bin, home, model, prompt, schema, timeoutSec, timeout
   if (j === undefined) return { ok: false, reason: 'bad_output', privateText: r.stdout };
   const text = typeof j.response === 'string' ? j.response : j.response == null ? '' : JSON.stringify(j.response);
   if (!schema) return { ok: true, text, ...(r.truncated ? { truncated: true } : {}) };
+  // agy 內的 Claude 模型：response 是「文字＋JSON」，照 schema 的結果在 structured_output
+  if (j.structured_output != null && typeof j.structured_output === 'object') return { ok: true, text, json: j.structured_output };
   if (typeof j.response !== 'string') return { ok: true, text, json: j.response };
   const parsed = parseLooseJson(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
   if (parsed.ok) return { ok: true, text, json: parsed.value };

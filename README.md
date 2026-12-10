@@ -126,6 +126,10 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 - `prefer`（選填）：帳號名稱陣列，規則同 `/v1/lease` 的 `prefer`（只在可用的帳號裡調順序，最多 10 個非空字串，其他格式回 400 `bad_request`）。例如兩個 claude 帳號都允許 `sonnet`，要先用其中一個就帶它的名字；那個帳號忙或被排除時照常換別的。
 - `only`（選填）：帳號名稱陣列，格式同 `prefer`。給了就**只**在這些帳號裡挑，不會換到別的帳號：指定的帳號忙回 429 `busy`、被排除回 429 `reserve`／`unavailable`、跑了失敗回 502 `all_failed`（或 `bad_output` 等原本的結果）。指定的名字都不存在，或都不是這個 `model` 的供應商、不允許這個 `model`，回 400 `no_account`。`[]`、`null` 當作沒給。可跟 `prefer` 一起用（`only` 先篩、`prefer` 再排順序）。
 - 照 `model` 決定供應商：`haiku`、`sonnet`、`opus` 與 `claude-` 開頭的名稱派給 claude 帳號，其他名稱派給 agy 帳號。封鎖的模型（含 `fable` 各種寫法與 `blockedModels`）先被擋掉，不會走到這一步。請求紀錄的 provider 欄位記實際用的供應商。
+- `provider`（選填）：`agy` 或 `claude`，蓋過上一條照名稱的分流，其他值回 400 `bad_request`。用途是 agy 裡也有的 Claude 模型（例如 `claude-sonnet-5-5-low`）：不帶會派給 claude 帳號，帶 `"provider": "agy"` 才走 agy 帳號。不帶跟以前完全一樣。
+- `respectReserve`（選填）：只有 `true` 才算。`priority` 金鑰這一次也照週保留線（`thresholds.reserveWeek`）排除帳號，而且全被排除時不硬用，回 429 `reserve`（或 `unavailable`），等於這一次挑帳號時當成 `normal`。給「可以晚一點、或有別的備援」的呼叫用，把保留線以下的額度留給真正急的 `priority` 呼叫。不帶或 `false` 跟以前一樣；全域門檻數字不變。
+- `minWeek`（選填）：0 到 100 的整數，週剩餘低於它的帳號不算候選（額度未知的不擋），`priority` 也不硬用；全被擋回 429 `{ "reason": "reserve", "why": "min_week" }`。其他格式回 400 `bad_request`。不帶等於 0。
+- **agy 帳號有兩條獨立額度**：`agy -p /usage` 的 `Gemini Models` 與 `Claude and GPT models`。agy 帳號跑 `claude-`、`gpt` 開頭的模型時，五小時門檻、週保留線、`minWeek` 都看 `Claude and GPT models` 那條；撞額度的冷卻也分開記（Gemini 記在帳號名稱，Claude／GPT 記在 `帳號名:cg`），Gemini 用光不會擋到 agy 裡的 Claude，反過來也一樣。agy 裡的 Claude 模型帶 `schema` 時，結果取 agy 輸出的 `structured_output`。
 
 成功回 200：
 
@@ -177,6 +181,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 - `provider`（`agy` 或 `claude`，預設 `agy`，其他值回 400 `bad_request`）決定借哪一種帳號；回應的 `provider` 是借到的帳號的供應商。
 - `prefer`（選填）：帳號名稱陣列，最多 10 個非空字串，其他格式回 400 `bad_request`。在「本來就借得到」的帳號（同供應商、model 允許、門檻與 `strict` 規則不變、沒被借出、沒冷卻）之中，`prefer` 裡的先試，照給的順序，之後才是一般排序（週額度最早重置的先等）。`prefer` 不會讓借不到的帳號變成借得到（冷卻中、五小時低於 `min5h` 且 `strict`、已借出、model 不允許的都照舊排除，改借別的帳號）；不認得的名字直接忽略。
 - `only`（選填）：只借這些帳號，規則同 `/v1/chat` 的 `only`：指定的帳號都借不到回 429（不借別的），名字都對不上回 400 `no_account`。
+- `respectReserve`、`minWeek`（選填）：規則同 `/v1/chat`。例如試玩帶 `"minWeek": 40`：週額度剩不到 40% 就借不到（429 `reserve`、`why: "min_week"`），留給文字回覆。借帳號沒有 `model`，看的是 Gemini 那條。
 - `model` 選填：帶了就只借允許該模型的帳號；模型在封鎖清單內，或沒有任何該供應商的帳號允許它，回 400 `bad_model`。沒帶就不看模型。借出後借用者拿到 HOME 自己跑 CLI，撞到模型名稱失效要自己辨認（agy 是 `invalid model selection`／`not recognized as a known model` 訊息）。
 - `strict` 只有 `true` 才算：開了以後，帳號全被排除（例如週額度低於保留線）時即使是 `priority` 金鑰也不硬借，回 429 `unavailable`；沒開的 `priority` 金鑰維持原本「照順序硬用」。
 - 閘道重開（或當掉後再起來）時，還沒過期（借出時間＋`minutes`＋5 分鐘還在未來）的借據會重新拿鎖並握到歸還或到期，跟原本一樣可以歸還；重新拿到鎖之前這個帳號不會交給別人。接回的借據不還原 MCP（借用者可能正在用），留給歸還後下一次 chat 開頭還原；還有 MCP 狀態檔沒還原的帳號不會被借出。已經過期、或等不到鎖的借據標成 `restart`。
@@ -187,7 +192,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 
 ### GET /v1/accounts
 
-回陣列，每個帳號：`name`、`provider`（`agy` 或 `claude`）、`enabled`、`five`、`week`（剩餘百分比或 `null`）、`fiveReset`、`weekReset`（毫秒時間戳）、`usageAgeMin`（快取多久）、`cooling`、`coolUntil`、`leased`、`leaseTask`。不含路徑與 home。
+回陣列，每個帳號：`name`、`provider`（`agy` 或 `claude`）、`enabled`、`five`、`week`（剩餘百分比或 `null`）、`fiveReset`、`weekReset`（毫秒時間戳）、`usageAgeMin`（快取多久）、`cooling`、`coolUntil`、`cgFive`、`cgWeek`、`cgWeekReset`、`cgCoolUntil`（agy 帳號 `Claude and GPT models` 那條額度與冷卻，沒有就是 `null`）、`leased`、`leaseTask`。不含路徑與 home。
 
 只讀快取、立刻回應；背景每 2 分鐘更新閒置帳號的額度（啟動時先更新一次）。帳號被借出、正在跑、還原中，或鎖被別的程序拿著時不更新，`usageAgeMin` 會照實變大。
 

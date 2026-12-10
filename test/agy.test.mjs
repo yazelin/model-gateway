@@ -21,10 +21,24 @@ const USAGE = [
   'Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t',
 ].join('\n');
 
-test('parseUsage：只讀 Gemini 兩行', () => {
+test('parseUsage：Gemini 兩行放最上層，Claude and GPT 兩行放 cg（兩條獨立額度）', () => {
   assert.deepEqual(parseUsage(USAGE), {
     five: 94, week: 50,
     fiveReset: Date.parse('2026-11-30T10:17:33Z'), weekReset: Date.parse('2026-12-03T08:07:01Z'),
+    cg: { five: null, week: 0, fiveReset: null, weekReset: Date.parse('2026-12-02T09:47:26Z') },
+  });
+});
+
+test('parseUsage：沒有 Claude and GPT 行就沒有 cg', () => {
+  assert.equal(parseUsage('Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-03T08:07:01Z').cg, undefined);
+});
+
+test('chat：agy 回 structured_output 時優先用它（agy 內 Claude 模型的 response 是文字＋JSON）', async () => {
+  const home = tmp();
+  await withEnv({ FAKE_AGY_MODE: 'structured' }, async () => {
+    const r = await chat({ bin, home, model: 'claude-sonnet-5-5-low', prompt: 'x', schema: '{"type":"object"}', timeoutSec: 10 });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.json, { pick: 2 });
   });
 });
 

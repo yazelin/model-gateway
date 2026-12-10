@@ -38,6 +38,10 @@ export function parseImage(v) {
   if (!spec.ok(buf)) return { reason: 'bad_image' };
   return { image: { data, mediaType: spec.mediaType }, type: t === 'jpg' ? 'jpeg' : t, bytes: buf.length };
 }
+// minWeek：0 到 100 的整數；undefined／null 當 0（不擋）；格式不對回 null
+const minWeekOf = (v) => (v === undefined || v === null ? 0 : Number.isInteger(v) && v >= 0 && v <= 100 ? v : null);
+// respectReserve:true：priority 金鑰這一次也照保留線排除（挑帳號時當 normal），被擋回 429 reserve、不硬用；不帶照舊
+const pickClass = (id, body) => (body.respectReserve === true ? 'normal' : id.class);
 const DEFAULT_WAIT = 60;
 const MAX_WAIT = 120;
 const DEFAULT_TIMEOUT = 180;
@@ -109,14 +113,16 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     const image = img.image;
     const logPrompt = image ? `${prompt}\n[附圖 ${img.type} ${Math.max(1, Math.round(img.bytes / 1024))} KB]` : prompt;
     // prefer：只調順序；only：只在這些帳號裡挑（嚴格指定）。都同 /v1/lease
-    const prefer = nameList(body.prefer), only = nameList(body.only);
-    if (!prefer || !only) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const prefer = nameList(body.prefer), only = nameList(body.only), minWeek = minWeekOf(body.minWeek);
+    if (!prefer || !only || minWeek === null) return send(res, 400, { ok: false, reason: 'bad_request' });
     // 封鎖的模型（含 fable 各種寫法）在決定供應商之前就擋掉：記一筆，不碰帳號池
     if (isBlocked(model, blockedExtra)) {
       logK(id, { key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt: logPrompt });
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
-    const prov = providerOf(model);
+    // provider（選填）：'agy' 或 'claude'，蓋過照名稱的分流（例如 agy 裡的 claude-sonnet-5-5-low 要帶 provider:'agy'）；不帶照舊
+    if (body.provider != null && !['agy', 'claude'].includes(body.provider)) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const prov = body.provider ?? providerOf(model);
     // 只有 claude 讀得了圖；agy 回清楚的錯誤，不把圖靜默丟掉
     if (image && prov !== 'claude') {
       logK(id, { key_id: id.id, task, provider: prov, kind: 'chat', ms: 0, ok: 0, reason: 'image_unsupported', prompt: logPrompt });
@@ -127,7 +133,7 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     const schema = body.schema == null ? undefined : typeof body.schema === 'string' ? body.schema : JSON.stringify(body.schema);
     const t0 = now();
     const r = await pool.withAccount({
-      keyClass: id.class, task, waitSec, signal, provider: prov, model, prefer, only,
+      keyClass: pickClass(id, body), task, waitSec, signal, provider: prov, model, prefer, only, minWeek,
       run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, ...(image ? { image } : {}), timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }); },
     });
     const ms = now() - t0;
@@ -164,9 +170,9 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
     // prefer：帳號名稱清單（最多 10 個非空字串）；只調順序，不認得的名字由 pool 忽略
-    const prefer = nameList(body.prefer), only = nameList(body.only);
-    if (!prefer || !only) return send(res, 400, { ok: false, reason: 'bad_request' });
-    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true, prefer, only });
+    const prefer = nameList(body.prefer), only = nameList(body.only), minWeek = minWeekOf(body.minWeek);
+    if (!prefer || !only || minWeek === null) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const r = await pool.lease({ keyClass: pickClass(id, body), task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true, prefer, only, minWeek });
     const base = { key_id: id.id, task, provider: prov, kind: 'lease', account: r.account };
     if (r.reason === 'aborted') { logK(id, { ...base, ok: 0, reason: 'aborted' }); return; }
     if (r.leaseId !== undefined) {
@@ -210,6 +216,11 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
       usageAgeMin: s.usageAt ? Math.round((t - s.usageAt) / 60000) : null,
       cooling: !!(s.coolUntil && s.coolUntil > t),
       coolUntil: s.coolUntil ?? null,
+      // agy 帳號另一條獨立額度（Claude and GPT models）；沒有就是 null
+      cgFive: s.usage?.cg?.five ?? null,
+      cgWeek: s.usage?.cg?.week ?? null,
+      cgWeekReset: s.usage?.cg?.weekReset ?? null,
+      cgCoolUntil: s.cgCoolUntil ?? null,
       leased: s.leased,
       leaseTask: s.leaseTask,
     })));

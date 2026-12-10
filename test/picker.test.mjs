@@ -218,3 +218,21 @@ test('prefer：全被排除、priority 照用時順序不受 prefer 影響', () 
   const r = pickOrder({ ...base, keyClass: 'priority', accounts: acc('A', 'C'), usage, prefer: ['C'] });
   assert.deepEqual(r.order, ['A', 'C']);
 });
+
+// minWeek（12-10，試玩在週額度剩不到 40% 時暫停）：週剩低於 minWeek 的帳號排除，priority 也不硬用
+test('minWeek：週剩 39% 被擋（reason reserve、why min_week），41% 放行', () => {
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A'), usage: { A: u(80, 39, '12-03') }, minWeek: 40 }), { order: [], reason: 'reserve', why: 'min_week' });
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A'), usage: { A: u(80, 41, '12-03') }, minWeek: 40 }).order, ['A']);
+});
+
+test('minWeek：priority 全被擋也不硬用；只擋低於門檻的那個', () => {
+  const usage = { A: u(80, 39, '12-03'), B: u(80, 30, '12-07') };
+  assert.deepEqual(pickOrder({ ...base, keyClass: 'priority', accounts: acc('A', 'B'), usage, minWeek: 40 }), { order: [], reason: 'reserve', why: 'min_week' });
+  const mixed = { A: u(80, 39, '12-03'), B: u(80, 90, '12-07') };
+  assert.deepEqual(pickOrder({ ...base, keyClass: 'priority', accounts: acc('A', 'B'), usage: mixed, minWeek: 40 }).order, ['B']);
+});
+
+test('minWeek：額度未知的帳號不擋（同保留線）；沒給 minWeek 行為不變', () => {
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A'), usage: {}, minWeek: 40 }).order, ['A']);
+  assert.deepEqual(pickOrder({ ...base, accounts: acc('A'), usage: { A: u(80, 39, '12-03') } }).order, ['A']);
+});

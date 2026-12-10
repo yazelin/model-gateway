@@ -40,7 +40,7 @@ export function exclusions(n, {
 
 export function pickOrder({
   accounts, usage = {}, cooldowns = {}, busy = new Set(), keyClass = 'normal',
-  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true, prefer = [],
+  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true, prefer = [], minWeek = 0,
 }) {
   const min5h = thresholds.min5h ?? 15;
   const reserveWeek = thresholds.reserveWeek ?? 20;
@@ -49,10 +49,14 @@ export function pickOrder({
   // 取得時間戳在指定時區的日期字串（YYYY-MM-DD），可直接字串比較
   const dayKey = (ts) => (ts ? f.format(new Date(ts)) : '9999-99-99');
 
-  const names = accounts
+  const enabledNames = accounts
     .map((a) => (typeof a === 'string' ? { name: a, enabled: true } : a))
     .filter((a) => a.enabled !== false)
     .map((a) => a.name);
+  // minWeek（呼叫端選填，例如試玩 40）：週剩低於它的帳號整個不算候選，priority 全被擋也不硬用；額度未知的不擋（同保留線）
+  const lowWeek = (n) => { const x = freshUsage(usage, n, now); return minWeek > 0 && !!x && x.week != null && x.week < minWeek; };
+  const names = enabledNames.filter((n) => !lowWeek(n));
+  if (enabledNames.length && !names.length) return { order: [], reason: 'reserve', why: 'min_week' };
 
   // 用量查不到或快取過期：視為可用，沒有重置資訊就排在有資訊的後面
   const info = (n) => freshUsage(usage, n, now);

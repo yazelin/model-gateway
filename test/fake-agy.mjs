@@ -81,6 +81,10 @@ if (mode === 'escape') {
 } else if (mode === 'badjson') {
   process.stdout.write('not json at all');
   conc(-1);
+} else if (mode === 'structured') {
+  // agy 內的 Claude 模型帶 --json-schema：response 是「文字＋JSON」，正確結果在 structured_output（12-10 在 .11 實測的格式）
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: '好冷喔。\n{"pick":1}\n', structured_output: { pick: 2 } }));
+  conc(-1);
 } else {
   process.stdout.write(JSON.stringify({ response: env.FAKE_AGY_RESPONSE ?? 'hello', usage: { tokens: 1 } }));
   conc(-1);

@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pickOrder, exclusions } from './picker.mjs';
-import { allows } from './models.mjs';
+import { allows, familyOf, coolKey } from './models.mjs';
 
 const USAGE_TTL_MS = 2 * 60 * 1000; // 額度快取 2 分鐘
 const USAGE_TIMEOUT_MS = 20 * 1000; // 查一次 /usage 最多 20 秒
@@ -128,8 +128,9 @@ export async function createPool({ config, db, providers, provider, now = Date.n
     };
   };
 
-  // 依最新額度設冷卻：five 或 week 為 0 時冷卻到對應的重置時間（不知道就 1 小時）
-  const coolFromUsage = (name, u) => {
+  // 依最新額度設冷卻：five 或 week 為 0 時冷卻到對應的重置時間（不知道就 1 小時）。
+  // agy 的 Claude and GPT 那條（u.cg）另外冷卻在「帳號名:cg」，不影響 Gemini
+  const coolOne = (key, u) => {
     if (!u) return;
     const t = now();
     const ends = [];
@@ -137,9 +138,12 @@ export async function createPool({ config, db, providers, provider, now = Date.n
     if (u.week === 0) ends.push(u.weekReset && u.weekReset > t ? u.weekReset : t + QUOTA_FALLBACK_MS);
     if (ends.length) {
       const until = Math.max(...ends);
-      if (until > (db.cooldowns.get(name) ?? 0)) db.cooldowns.set(name, until);
+      if (until > (db.cooldowns.get(key) ?? 0)) db.cooldowns.set(key, until);
     }
   };
+  const coolFromUsage = (name, u) => { coolOne(name, u); if (u?.cg) coolOne(coolKey(name, 'cg'), u.cg); };
+  // 某個家族看到的額度：main 就是整份；cg 只看 u.cg（沒有＝未知，不排除）
+  const famUsage = (u, fam) => (fam === 'cg' ? (u?.cg ? { ...u.cg, at: u.at } : undefined) : u);
 
   // 持鎖時讀一次額度並寫進快取
   const readUsageLocked = async (a) => {
@@ -179,11 +183,11 @@ export async function createPool({ config, db, providers, provider, now = Date.n
   const hasHome = (a, where) => { const h = a.callerHomes?.[where]; return typeof h === 'string' && h.length > 0; };
   // 這些帳號的額度與冷卻。query:false 只讀快取、不跑 /usage（給 keepOneForChat 看候選以外的帳號：
   // 判斷備用時不為不允許該模型的帳號跑任何指令）。
-  async function snapshot(names, { query = true } = {}) {
+  async function snapshot(names, { query = true, fam = 'main' } = {}) {
     const us = query ? await Promise.all(names.map((n) => usage(n))) : names.map((n) => fromCache(n));
     const usageMap = {}, cooldowns = {};
-    names.forEach((n, i) => { if (us[i]) usageMap[n] = us[i]; });
-    for (const n of names) { const u = db.cooldowns.get(n); if (u != null) cooldowns[n] = u; }
+    names.forEach((n, i) => { const f = famUsage(us[i], fam); if (f) usageMap[n] = f; });
+    for (const n of names) { const u = db.cooldowns.get(coolKey(n, fam)); if (u != null) cooldowns[n] = u; }
     return { names, usage: usageMap, cooldowns };
   }
 
@@ -192,7 +196,7 @@ export async function createPool({ config, db, providers, provider, now = Date.n
   // where（只有 lease 帶）：若是任一帳號 callerHomes 裡有值的鍵，候選只留下有這個 home 的帳號；
   // 一個都沒有回 no_home（設定對不上，等多久都一樣）。不是任何帳號的鍵＝只當紀錄用的標籤，不篩（glitch 的 repair、kb-exp）。
   // only：帳號名稱清單，給了就只在這些帳號裡挑（嚴格指定，不換到別的帳號）；篩完一個都沒有回 no_account。
-  async function order(keyClass, { provider: prov = 'agy', model, fallback = true, prefer = [], where, only = [] } = {}) {
+  async function order(keyClass, { provider: prov = 'agy', model, fallback = true, prefer = [], where, only = [], minWeek = 0 } = {}) {
     let cands = config.accounts.filter((a) => provOf(a) === prov && (model === undefined || model === null || allows(a, model)));
     if (!cands.length) return { order: [], reason: 'bad_model' };
     if (only.length) {
@@ -209,9 +213,9 @@ export async function createPool({ config, db, providers, provider, now = Date.n
     }
     const accounts = cands.map((a) => ({ name: a.name, enabled: enabledOf(a) }));
     const names = accounts.filter((a) => a.enabled).map((a) => a.name);
-    const seen = await snapshot(names);
+    const seen = await snapshot(names, { fam: familyOf(prov, model) });
     const busy = new Set(names.filter(isBusy));
-    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback, prefer });
+    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback, prefer, minWeek });
     return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)) };
   }
 
@@ -291,22 +295,24 @@ export async function createPool({ config, db, providers, provider, now = Date.n
   }
 
   // 撞額度：持鎖時重讀一次額度，冷卻到較早且晚於現在的重置時間；都不知道就 1 小時。
-  async function coolForQuota(a) {
-    const u = (await readUsageLocked(a)) ?? cache.get(a.name)?.value;
+  // fam：撞的是哪一條額度（agy 的 Claude 模型撞額度只冷卻「帳號名:cg」）
+  async function coolForQuota(a, fam = 'main') {
+    const u = famUsage((await readUsageLocked(a)) ?? cache.get(a.name)?.value, fam);
     const t = now();
     const ends = [u?.fiveReset, u?.weekReset].filter((x) => x && x > t);
     const until = ends.length ? Math.min(...ends) : t + QUOTA_FALLBACK_MS;
-    if (until > (db.cooldowns.get(a.name) ?? 0)) db.cooldowns.set(a.name, until);
+    const key = coolKey(a.name, fam);
+    if (until > (db.cooldowns.get(key) ?? 0)) db.cooldowns.set(key, until);
   }
 
-  const passReason = (o) => ({ ok: false, reason: o.reason, ...(o.retryAt !== undefined ? { retryAt: o.retryAt } : {}) });
+  const passReason = (o) => ({ ok: false, reason: o.reason, ...(o.why ? { why: o.why } : {}), ...(o.retryAt !== undefined ? { retryAt: o.retryAt } : {}) });
 
   // signal（AbortSignal）：等鎖時取消就殺掉等鎖的 flock 回 aborted；已在跑時交給 run（ctx.signal）。
   // provider（預設 agy）與 model 決定候選帳號，見 order()。
   // prefer：帳號名稱清單，可用的帳號裡這些先試（同 lease，只調順序）
-  async function withAccount({ keyClass = 'normal', task, run, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, prefer = [], only = [] }) {
+  async function withAccount({ keyClass = 'normal', task, run, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, prefer = [], only = [], minWeek = 0 }) {
     void task;
-    const o = await order(keyClass, { provider: prov, model, prefer, only });
+    const o = await order(keyClass, { provider: prov, model, prefer, only, minWeek });
     if (o.reason) return passReason(o);
     const attempts = [];
     const tried = new Set();
@@ -328,7 +334,7 @@ export async function createPool({ config, db, providers, provider, now = Date.n
           console.error(`[pool] 帳號 ${name} 代跑期間鎖被放開（持有者程序已結束）`);
           res = { ...res, lockLost: true };
         }
-        if (res.reason === 'quota') await coolForQuota(a);
+        if (res.reason === 'quota') await coolForQuota(a, familyOf(provOf(a), model));
       } finally {
         running.set(name, running.get(name) - 1);
         await holder.release();
@@ -369,8 +375,8 @@ export async function createPool({ config, db, providers, provider, now = Date.n
   // provider 沒給就是 agy（現有的借用者不變）；strict:true 時 priority 全被排除也不硬借（回 unavailable）。
   // prefer：帳號名稱清單，可借的帳號裡這些先試（排序在 pickOrder 做，不會讓不能借的帳號變能借）。
   // where：是某帳號 callerHomes 的鍵時只借有這個 home 的帳號，都沒有回 no_home（見 order()）。
-  async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, strict = false, prefer = [], only = [] } = {}) {
-    const o = await order(keyClass, { provider: prov, model, fallback: !strict, prefer, where, only });
+  async function lease({ keyClass = 'normal', task, minutes = 30, where, keyId, waitSec = defaultWaitSec, signal, provider: prov = 'agy', model, strict = false, prefer = [], only = [], minWeek = 0 } = {}) {
+    const o = await order(keyClass, { provider: prov, model, fallback: !strict, prefer, where, only, minWeek });
     if (o.reason) return passReason(o);
     // agy 帳號還有 MCP 狀態檔（上次關掉的 MCP 還沒開回來）就不借：借用者拿到的會是少了 MCP 的帳號；等 chat 開頭還原完再借
     let names = o.order.filter((n) => { const a = byName.get(n); return !isAgy(a) || !fs.existsSync(ctxOf(a).mcpStateFile); });
@@ -471,6 +477,7 @@ export async function createPool({ config, db, providers, provider, now = Date.n
         usage: fromCache(a.name),
         usageAt: c?.at ?? null,
         coolUntil: db.cooldowns.get(a.name),
+        cgCoolUntil: db.cooldowns.get(coolKey(a.name, 'cg')),
         busy: isBusy(a.name),
         restoring: restoring.has(a.name),
         leased: leased.has(a.name),

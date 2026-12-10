@@ -126,6 +126,131 @@ test('normal 在保留線外回 429 reserve；priority 照用', async () => {
   await s.stop();
 });
 
+test('respectReserve：priority 金鑰帶了就照保留線排除、回 429 reserve，不帶照舊硬用', async () => {
+  const t0 = Date.now();
+  const s = await boot({ usage: { a: usageText(80, 10, t0 + 3600e3, t0 + 3 * 86400e3) } }); // 週剩 10% < 20%
+  try {
+    const r = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ respectReserve: true }) });
+    assert.equal(r.status, 429);
+    assert.deepEqual(r.json, { ok: false, reason: 'reserve' });
+    const old = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody() });
+    assert.equal(old.status, 200);
+    assert.equal(old.json.ok, true);
+    const f = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ respectReserve: false }) });
+    assert.equal(f.status, 200);
+  } finally { await s.stop(); }
+});
+
+test('respectReserve：週額度夠時照常代跑', async () => {
+  const t0 = Date.now();
+  const s = await boot({ usage: { a: usageText(80, 60, t0 + 3600e3, t0 + 3 * 86400e3) } });
+  try {
+    const r = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ respectReserve: true }) });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+  } finally { await s.stop(); }
+});
+
+test('lease minWeek：週剩 39% 回 429 reserve（why min_week），41% 借得到；不帶照舊', async () => {
+  const t0 = Date.now();
+  const low = await boot({ usage: { a: usageText(80, 39, t0 + 3600e3, t0 + 3 * 86400e3) } });
+  try {
+    const r = await low.call('/v1/lease', { method: 'POST', key: low.keys.priority, body: { task: '試玩', minutes: 5, waitSec: 0, minWeek: 40 } });
+    assert.equal(r.status, 429);
+    assert.deepEqual(r.json, { ok: false, reason: 'reserve', why: 'min_week' });
+    const old = await low.call('/v1/lease', { method: 'POST', key: low.keys.priority, body: { task: '試玩', minutes: 5, waitSec: 0 } });
+    assert.equal(old.status, 200);
+  } finally { await low.stop(); }
+  const ok = await boot({ usage: { a: usageText(80, 41, t0 + 3600e3, t0 + 3 * 86400e3) } });
+  try {
+    const r = await ok.call('/v1/lease', { method: 'POST', key: ok.keys.priority, body: { task: '試玩', minutes: 5, waitSec: 0, minWeek: 40 } });
+    assert.equal(r.status, 200);
+    assert.ok(Number.isInteger(r.json.leaseId));
+  } finally { await ok.stop(); }
+});
+
+test('minWeek 格式不對回 400 bad_request', async () => {
+  const s = await boot();
+  try {
+    for (const v of [-1, 101, 'x', 1.5]) {
+      const r = await s.call('/v1/lease', { method: 'POST', key: s.keys.normal, body: { task: 't', minutes: 1, waitSec: 0, minWeek: v } });
+      assert.equal(r.status, 400, String(v));
+      const c = await s.call('/v1/chat', { method: 'POST', key: s.keys.normal, body: chatBody({ minWeek: v }) });
+      assert.equal(c.status, 400, String(v));
+    }
+  } finally { await s.stop(); }
+});
+
+// agy 帳號的 Claude／GPT 額度跟 Gemini 分開（12-10：b 的 Gemini 週剩 1%、Claude and GPT 週剩 94%）
+const usageBoth = (gFive, gWeek, cWeek, t0) => [
+  usageText(gFive, gWeek, t0 + 3600e3, t0 + 3 * 86400e3),
+  `Claude and GPT models\tWeekly Limit Remaining\t${cWeek}%\t${new Date(t0 + 5 * 86400e3).toISOString()}`,
+  'Claude and GPT models\tFive Hour Limit Remaining\t100%\t',
+].join('\n');
+
+test('provider:agy 讓 claude- 開頭的模型走 agy 帳號（不帶照舊派給 claude 帳號）', async () => {
+  const log = path.join(os.tmpdir(), `fam-log-${process.pid}-${Date.now()}`);
+  process.env.FAKE_AGY_LOG = log;
+  const s = await boot({ names: ['a'], claudeNames: ['c'], extra: { claudeBin } });
+  try {
+    const r = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy' }) });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.account, 'a');
+    const bad = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ provider: 'gemini' }) });
+    assert.equal(bad.status, 400);
+  } finally { delete process.env.FAKE_AGY_LOG; await s.stop(); fs.rmSync(log, { force: true }); }
+});
+
+test('respectReserve：agy 的 Claude 模型看 Claude and GPT 那條週額度，不看 Gemini', async () => {
+  const t0 = Date.now();
+  const s = await boot({ usage: { a: usageBoth(90, 1, 94, t0) } });
+  try {
+    const g = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ respectReserve: true }) });
+    assert.equal(g.status, 429);
+    assert.equal(g.json.reason, 'reserve');
+    const c = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy', respectReserve: true }) });
+    assert.equal(c.status, 200);
+    assert.equal(c.json.account, 'a');
+  } finally { await s.stop(); }
+  const low = await boot({ usage: { a: usageBoth(90, 80, 10, t0) } });
+  try {
+    const c = await low.call('/v1/chat', { method: 'POST', key: low.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy', respectReserve: true }) });
+    assert.equal(c.status, 429);
+    assert.equal(c.json.reason, 'reserve');
+  } finally { await low.stop(); }
+});
+
+test('冷卻分家族：Gemini 撞額度的冷卻不擋 agy 的 Claude 模型；Claude 模型撞額度只冷卻 Claude 那條', async () => {
+  const t0 = Date.now();
+  const s = await boot({ usage: { a: usageBoth(90, 50, 90, t0) } });
+  try {
+    s.db.cooldowns.set('a', t0 + 3600e3); // Gemini 冷卻中
+    const g = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ respectReserve: true }) });
+    assert.equal(g.status, 429);
+    const c = await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy', respectReserve: true }) });
+    assert.equal(c.status, 200);
+    s.db.cooldowns.clear?.('a');
+  } finally { await s.stop(); }
+  const q = await boot({ usage: { a: usageBoth(90, 50, 90, t0) }, mode: { a: 'quota' } });
+  try {
+    await q.call('/v1/chat', { method: 'POST', key: q.keys.priority, body: chatBody({ model: 'claude-sonnet-5-5-low', provider: 'agy' }) });
+    assert.ok((q.db.cooldowns.get('a:cg') ?? 0) > t0, 'Claude 那條要冷卻');
+    assert.equal(q.db.cooldowns.get('a') ?? null, null, 'Gemini 那條不冷卻');
+  } finally { await q.stop(); }
+});
+
+test('/v1/accounts 附 Claude and GPT 那條額度（cgFive、cgWeek）', async () => {
+  const t0 = Date.now();
+  const s = await boot({ usage: { a: usageBoth(90, 1, 94, t0) } });
+  try {
+    await s.call('/v1/chat', { method: 'POST', key: s.keys.priority, body: chatBody() });
+    const r = await s.call('/v1/accounts', { key: s.keys.normal });
+    assert.equal(r.json[0].week, 1);
+    assert.equal(r.json[0].cgWeek, 94);
+    assert.equal(r.json[0].cgFive, 100);
+  } finally { await s.stop(); }
+});
+
 test('normal 只有 5 小時窗口不足：429 unavailable 帶 retryAt', async () => {
   const t0 = Date.now();
   const reset = t0 + 2 * 3600e3;
@@ -263,7 +388,7 @@ test('accounts 欄位正確且不含 home／lockFile／callerHomes／mcpStateFil
   const r = await s.call('/v1/accounts', { key: s.keys.normal });
   assert.equal(r.status, 200);
   assert.deepEqual(Object.keys(r.json[0]).sort(),
-    ['cooling', 'coolUntil', 'enabled', 'five', 'fiveReset', 'leased', 'leaseTask', 'name', 'provider', 'usageAgeMin', 'week', 'weekReset'].sort());
+    ['cgCoolUntil', 'cgFive', 'cgWeek', 'cgWeekReset', 'cooling', 'coolUntil', 'enabled', 'five', 'fiveReset', 'leased', 'leaseTask', 'name', 'provider', 'usageAgeMin', 'week', 'weekReset'].sort());
   assert.equal(r.json[0].five, 80);
   assert.equal(r.json[0].week, 60);
   for (const bad of ['home', 'lockFile', 'callerHomes', 'mcpStateFile', s.root, '/caller']) assert.ok(!r.text.includes(bad), bad);

@@ -31,3 +31,12 @@ export function allows(account, model) {
   if (isBlocked(model)) return false;
   return account.models == null || account.models.some((p) => matchModel(p, model));
 }
+
+// 額度家族：agy 帳號的 Gemini 與「Claude and GPT models」是兩條獨立額度，挑帳號、冷卻都分開算。
+// agy 帳號跑 claude-／gpt 開頭的模型＝'cg'；其他（含 claude 帳號）＝'main'。
+export function familyOf(provider, model) {
+  const m = normModel(model);
+  return provider === 'agy' && (m.startsWith('claude-') || m.startsWith('gpt')) ? 'cg' : 'main';
+}
+// 冷卻紀錄的鍵：main 沿用帳號名稱（舊紀錄照用），cg 是「帳號名:cg」
+export const coolKey = (name, fam = 'main') => (fam === 'cg' ? `${name}:cg` : name);

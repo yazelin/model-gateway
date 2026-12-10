@@ -40,7 +40,7 @@ export function exclusions(n, {
 
 export function pickOrder({
   accounts, usage = {}, cooldowns = {}, busy = new Set(), keyClass = 'normal',
-  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true, prefer = [], minWeek = 0,
+  thresholds = {}, now = Date.now(), tz = DEFAULT_TZ, fallback = true, prefer = [], minWeek = 0, sortBy = 'reset',
 }) {
   const min5h = thresholds.min5h ?? 15;
   const reserveWeek = thresholds.reserveWeek ?? 20;
@@ -60,8 +60,15 @@ export function pickOrder({
 
   // 用量查不到或快取過期：視為可用，沒有重置資訊就排在有資訊的後面
   const info = (n) => freshUsage(usage, n, now);
+  // sortBy 'remaining'（agy 的 Claude/GPT 家族用，亞澤 12-10）：五小時與每週取較低者，剩得多的先用，讓帳號輪流扛；
+  // 'reset'（預設）：週重置最早者先用、同天週剩多的先
   const sortKey = (n) => {
     const x = info(n);
+    if (sortBy === 'remaining') {
+      if (!x) return ['', 0];
+      const left = Math.min(x.five ?? 100, x.week ?? 100);
+      return ['', -left];
+    }
     return x ? [dayKey(x.weekReset), -(x.week ?? 0)] : ['9999-99-99', 0];
   };
   const sorter = (a, b) => {

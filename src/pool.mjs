@@ -213,9 +213,10 @@ export async function createPool({ config, db, providers, provider, now = Date.n
     }
     const accounts = cands.map((a) => ({ name: a.name, enabled: enabledOf(a) }));
     const names = accounts.filter((a) => a.enabled).map((a) => a.name);
-    const seen = await snapshot(names, { fam: familyOf(prov, model) });
+    const fam = familyOf(prov, model);
+    const seen = await snapshot(names, { fam });
     const busy = new Set(names.filter(isBusy));
-    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback, prefer, minWeek });
+    const o = pickOrder({ accounts, usage: seen.usage, cooldowns: seen.cooldowns, busy, keyClass, thresholds: thresholds(), now: now(), tz: config.tz, fallback, prefer, minWeek, sortBy: fam === 'cg' ? 'remaining' : 'reset' });
     return o.reason ? o : { ...o, order: o.order.filter((n) => !restoring.has(n)) };
   }
 

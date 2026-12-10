@@ -236,3 +236,10 @@ test('minWeek：額度未知的帳號不擋（同保留線）；沒給 minWeek �
   assert.deepEqual(pickOrder({ ...base, accounts: acc('A'), usage: {}, minWeek: 40 }).order, ['A']);
   assert.deepEqual(pickOrder({ ...base, accounts: acc('A'), usage: { A: u(80, 39, '12-03') } }).order, ['A']);
 });
+
+test('sortBy remaining：五小時與每週取較低者，剩多的先；預設 reset 照週重置', () => {
+  const now = Date.now();
+  const usage = { a: { at: now, five: 48, week: 54, weekReset: now + 86400e3 }, b: { at: now, five: 96, week: 92, weekReset: now + 4 * 86400e3 } };
+  assert.deepEqual(pickOrder({ accounts: ['a', 'b'], usage, now, sortBy: 'remaining' }).order, ['b', 'a']);
+  assert.deepEqual(pickOrder({ accounts: ['a', 'b'], usage, now }).order, ['a', 'b']);
+});

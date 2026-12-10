@@ -129,7 +129,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 - `provider`（選填）：`agy` 或 `claude`，蓋過上一條照名稱的分流，其他值回 400 `bad_request`。用途是 agy 裡也有的 Claude 模型（例如 `claude-sonnet-5-5-low`）：不帶會派給 claude 帳號，帶 `"provider": "agy"` 才走 agy 帳號。不帶跟以前完全一樣。
 - `respectReserve`（選填）：只有 `true` 才算。`priority` 金鑰這一次也照週保留線（`thresholds.reserveWeek`）排除帳號，而且全被排除時不硬用，回 429 `reserve`（或 `unavailable`），等於這一次挑帳號時當成 `normal`。給「可以晚一點、或有別的備援」的呼叫用，把保留線以下的額度留給真正急的 `priority` 呼叫。不帶或 `false` 跟以前一樣；全域門檻數字不變。
 - `minWeek`（選填）：0 到 100 的整數，週剩餘低於它的帳號不算候選（額度未知的不擋），`priority` 也不硬用；全被擋回 429 `{ "reason": "reserve", "why": "min_week" }`。其他格式回 400 `bad_request`。不帶等於 0。
-- **agy 帳號有兩條獨立額度**：`agy -p /usage` 的 `Gemini Models` 與 `Claude and GPT models`。agy 帳號跑 `claude-`、`gpt` 開頭的模型時，五小時門檻、週保留線、`minWeek` 都看 `Claude and GPT models` 那條；撞額度的冷卻也分開記（Gemini 記在帳號名稱，Claude／GPT 記在 `帳號名:cg`），Gemini 用光不會擋到 agy 裡的 Claude，反過來也一樣。agy 裡的 Claude 模型帶 `schema` 時，結果取 agy 輸出的 `structured_output`。
+- **agy 帳號有兩條獨立額度**：`agy -p /usage` 的 `Gemini Models` 與 `Claude and GPT models`。agy 帳號跑 `claude-`、`gpt` 開頭的模型時，五小時門檻、週保留線、`minWeek` 都看 `Claude and GPT models` 那條；撞額度的冷卻也分開記（Gemini 記在帳號名稱，Claude／GPT 記在 `帳號名:cg`），Gemini 用光不會擋到 agy 裡的 Claude，反過來也一樣。agy 裡的 Claude 模型帶 `schema` 時，結果取 agy 輸出的 `structured_output`。挑帳號的順序也分開：Gemini 照舊週重置早的先用；Claude／GPT 那條照剩餘額度排（五小時與每週取較低者，剩得多的先用），讓幾個帳號輪流扛（亞澤 12-10：a 的 Claude 額度 40 分鐘用掉一半、b 幾乎沒動）。
 
 成功回 200：
 

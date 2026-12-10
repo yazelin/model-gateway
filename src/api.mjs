@@ -16,6 +16,12 @@ const IMAGE_TYPES = {
 };
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
+// prefer／only：帳號名稱清單，最多 10 個非空字串；undefined／null 當空陣列；格式不對回 null
+const nameList = (v) => {
+  if (v === undefined || v === null) return [];
+  return Array.isArray(v) && v.length <= 10 && v.every((n) => typeof n === 'string' && n.trim()) ? v : null;
+};
+
 // 驗 /v1/chat 的 image 欄位：沒帶（undefined／null）回 { none:true }；
 // 好的回 { image: { data, mediaType }, type, bytes }；壞的回 { reason: 'bad_image'|'image_too_large' }
 export function parseImage(v) {
@@ -102,9 +108,9 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     if (img.reason) return send(res, 400, { ok: false, reason: img.reason });
     const image = img.image;
     const logPrompt = image ? `${prompt}\n[附圖 ${img.type} ${Math.max(1, Math.round(img.bytes / 1024))} KB]` : prompt;
-    // prefer：帳號名稱清單（最多 10 個非空字串），只調順序，同 /v1/lease
-    const prefer = body.prefer === undefined || body.prefer === null ? [] : body.prefer;
-    if (!Array.isArray(prefer) || prefer.length > 10 || prefer.some((n) => typeof n !== 'string' || !n.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
+    // prefer：只調順序；only：只在這些帳號裡挑（嚴格指定）。都同 /v1/lease
+    const prefer = nameList(body.prefer), only = nameList(body.only);
+    if (!prefer || !only) return send(res, 400, { ok: false, reason: 'bad_request' });
     // 封鎖的模型（含 fable 各種寫法）在決定供應商之前就擋掉：記一筆，不碰帳號池
     if (isBlocked(model, blockedExtra)) {
       logK(id, { key_id: id.id, task, provider: null, kind: 'chat', ms: 0, ok: 0, reason: 'bad_model', prompt: logPrompt });
@@ -121,7 +127,7 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     const schema = body.schema == null ? undefined : typeof body.schema === 'string' ? body.schema : JSON.stringify(body.schema);
     const t0 = now();
     const r = await pool.withAccount({
-      keyClass: id.class, task, waitSec, signal, provider: prov, model, prefer,
+      keyClass: id.class, task, waitSec, signal, provider: prov, model, prefer, only,
       run: (acc) => { const p = provs[acc.provider ?? prov]; return p.chat({ bin: p.bin, home: acc.home, model, prompt, schema, ...(image ? { image } : {}), timeoutSec, mcpOff: acc.mcpOff, mcpStateFile: acc.mcpStateFile, signal: acc.signal }); },
     });
     const ms = now() - t0;
@@ -137,6 +143,8 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     if (r.reason === 'bad_output') return send(res, 200, { ok: false, reason: 'bad_output' });
     // 模型名稱失效：呼叫端帶的 model 不對（例如被下架），換帳號也一樣，回 400 讓呼叫端知道要改名稱
     if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
+    // no_account：only 指定的帳號都不存在或不允許這個 model（設定錯，等多久都一樣）
+    if (r.reason === 'no_account') return send(res, 400, { ok: false, reason: 'no_account' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     if (r.reason === 'all_failed') return send(res, 502, { ok: false, reason: 'all_failed' });
     return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
@@ -156,9 +164,9 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
       return send(res, 400, { ok: false, reason: 'bad_model' });
     }
     // prefer：帳號名稱清單（最多 10 個非空字串）；只調順序，不認得的名字由 pool 忽略
-    const prefer = body.prefer === undefined || body.prefer === null ? [] : body.prefer;
-    if (!Array.isArray(prefer) || prefer.length > 10 || prefer.some((n) => typeof n !== 'string' || !n.trim())) return send(res, 400, { ok: false, reason: 'bad_request' });
-    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true, prefer });
+    const prefer = nameList(body.prefer), only = nameList(body.only);
+    if (!prefer || !only) return send(res, 400, { ok: false, reason: 'bad_request' });
+    const r = await pool.lease({ keyClass: id.class, task, minutes, where, keyId: id.id, waitSec, signal, provider: prov, model, strict: body.strict === true, prefer, only });
     const base = { key_id: id.id, task, provider: prov, kind: 'lease', account: r.account };
     if (r.reason === 'aborted') { logK(id, { ...base, ok: 0, reason: 'aborted' }); return; }
     if (r.leaseId !== undefined) {
@@ -170,6 +178,7 @@ export function createApi({ config, db, pool, providers, provider, now = Date.no
     if (r.reason === 'bad_model') return send(res, 400, { ok: false, reason: 'bad_model' });
     // no_home：where 要的 home 沒有任何候選帳號有，設定錯，回 400 讓呼叫端馬上失敗（429 會被當成晚點再試）
     if (r.reason === 'no_home') return send(res, 400, { ok: false, reason: 'no_home' });
+    if (r.reason === 'no_account') return send(res, 400, { ok: false, reason: 'no_account' });
     if (isGatewayReason(r.reason)) return send(res, 429, gatewayReason(r));
     return send(res, 500, { ok: false, reason: r.reason === 'lock_error' ? 'lock_error' : 'internal' });
   }

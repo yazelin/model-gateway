@@ -630,3 +630,62 @@ test('chat：prefer 讓指定帳號先跑（兩個方向都測）；格式不對
   }
   await s.stop();
 });
+
+// ── only：只在指定帳號裡挑，都不可用就回失敗，不換到別的帳號（12-10 茶館看圖只准帳號 c）──
+const cdBoot = (extra = {}) => boot({ names: [], claudeNames: ['c', 'd'], usage: { c: claudeUsage(0, 0), d: claudeUsage(0, 0) }, ...extra });
+
+test('chat only：只由指定帳號回答；c 被鎖住回 429 busy、c 額度用完回失敗，都不落到 d', async () => {
+  const s = await cdBoot();
+  for (let i = 0; i < 3; i++) {
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', only: ['c'] }));
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.account, 'c');
+  }
+  const c = s.accounts.find((a) => a.name === 'c');
+  const rel = await holdExternally(c.lockFile);
+  try {
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', only: ['c'], waitSec: 0 }));
+    assert.equal(r.status, 429, r.text);
+    assert.equal(r.json.reason, 'busy');
+    // 負控制：不帶 only 就換 d 跑
+    const r2 = await post(s, '/v1/chat', chatBody({ model: 'sonnet', waitSec: 0 }));
+    assert.equal(r2.json.account, 'd');
+  } finally { await rel(); }
+  await s.stop();
+  const s2 = await cdBoot({ mode: { c: 'quota' } });
+  const r3 = await post(s2, '/v1/chat', chatBody({ model: 'sonnet', only: ['c'], waitSec: 0 }));
+  assert.equal(r3.json.ok, false, r3.text);
+  assert.notEqual(r3.json.account, 'd');
+  assert.ok(s2.db.requests.list().every((x) => x.account !== 'd'), '紀錄裡不能有 d');
+  await s2.stop();
+});
+
+test('chat only：指定的帳號都不存在或不允許這個 model 回 400 no_account；格式不對 400 bad_request', async () => {
+  const s = await cdBoot({ names: ['a'] });
+  for (const only of [['x'], ['a']]) { // a 是 agy 帳號，不跑 sonnet
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', only }));
+    assert.equal(r.status, 400, JSON.stringify(only));
+    assert.deepEqual(r.json, { ok: false, reason: 'no_account' });
+  }
+  for (const only of ['c', [1], [''], Array(11).fill('c')]) {
+    const r = await post(s, '/v1/chat', chatBody({ model: 'sonnet', only }));
+    assert.equal(r.status, 400, JSON.stringify(only));
+    assert.equal(r.json.reason, 'bad_request');
+  }
+  // [] 與 null 當沒給
+  for (const only of [[], null]) assert.equal((await post(s, '/v1/chat', chatBody({ model: 'sonnet', only }))).status, 200);
+  await s.stop();
+});
+
+test('lease only：只借指定帳號；它借出中就回 busy，不借別的', async () => {
+  const s = await cdBoot();
+  const l1 = await post(s, '/v1/lease', { task: 't', provider: 'claude', only: ['d'], waitSec: 0 });
+  assert.equal(l1.status, 200, l1.text);
+  assert.equal(l1.json.account, 'd');
+  const l2 = await post(s, '/v1/lease', { task: 't', provider: 'claude', only: ['d'], waitSec: 0 });
+  assert.equal(l2.status, 429, l2.text);
+  assert.equal(l2.json.reason, 'busy');
+  const l3 = await post(s, '/v1/lease', { task: 't', provider: 'claude', only: ['zz'], waitSec: 0 });
+  assert.deepEqual([l3.status, l3.json.reason], [400, 'no_account']);
+  await s.stop();
+});

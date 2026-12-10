@@ -116,7 +116,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 
 ```
 { "prompt": "...", "model": "...", "task": "標籤", "timeoutSec": 180, "waitSec": 60, "schema": { ... },
-  "image": { "data": "<base64>", "type": "png" }, "prefer": ["帳號名"] }
+  "image": { "data": "<base64>", "type": "png" }, "prefer": ["帳號名"], "only": ["帳號名"] }
 ```
 
 - `prompt`、`model` 必填；`task` 只是紀錄用的標籤（預設 `chat`）。
@@ -124,6 +124,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 - `schema` 可為物件或字串；有帶的話要求模型回符合的 JSON。
 - `image`（選填）：附一張圖讓模型看。`type` 只收 `png`、`jpeg`（`jpg` 也可）、`webp`；`data` 是標準 base64（不帶 `data:` 前綴），解碼後最多 2 MB，檔頭要跟 `type` 對得上。資料不對回 400 `bad_image`，太大回 400 `image_too_large`，都不碰帳號。只有 claude 模型讀得了圖：送給 agy 模型回 400 `image_unsupported`（不會把圖丟掉只跑文字）。claude 帳號收到圖時改用 `claude -p --input-format stream-json --output-format stream-json`，圖跟提示包成一則訊息從 stdin 送進去，工具照樣全關，不開 Read、不寫暫存檔。請求紀錄的 `prompt` 欄位只存提示加一行 `[附圖 png 12 KB]`，不存圖。`image: null` 當作沒帶。
 - `prefer`（選填）：帳號名稱陣列，規則同 `/v1/lease` 的 `prefer`（只在可用的帳號裡調順序，最多 10 個非空字串，其他格式回 400 `bad_request`）。例如兩個 claude 帳號都允許 `sonnet`，要先用其中一個就帶它的名字；那個帳號忙或被排除時照常換別的。
+- `only`（選填）：帳號名稱陣列，格式同 `prefer`。給了就**只**在這些帳號裡挑，不會換到別的帳號：指定的帳號忙回 429 `busy`、被排除回 429 `reserve`／`unavailable`、跑了失敗回 502 `all_failed`（或 `bad_output` 等原本的結果）。指定的名字都不存在，或都不是這個 `model` 的供應商、不允許這個 `model`，回 400 `no_account`。`[]`、`null` 當作沒給。可跟 `prefer` 一起用（`only` 先篩、`prefer` 再排順序）。
 - 照 `model` 決定供應商：`haiku`、`sonnet`、`opus` 與 `claude-` 開頭的名稱派給 claude 帳號，其他名稱派給 agy 帳號。封鎖的模型（含 `fable` 各種寫法與 `blockedModels`）先被擋掉，不會走到這一步。請求紀錄的 provider 欄位記實際用的供應商。
 
 成功回 200：
@@ -141,6 +142,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 | 200 | `{ "ok": false, "reason": "bad_output" }` | 模型回的 JSON 壞掉或不符 `schema`；不重試、不換帳號 |
 | 400 | `bad_request`、`bad_json` | 缺必填欄位（`model` 是空字串或全空白也算）、本體不是 JSON 物件 |
 | 400 | `bad_model` | `model` 在封鎖清單內（含 fable 各種寫法），或沒有任何帳號允許它：直接回，不碰帳號池，只留一筆請求紀錄。另外也用於 `model` 名稱失效（例如供應商下架或改名，agy 回 `invalid model selection`／`not recognized as a known model`）；每個帳號結果都一樣，所以不換帳號、只試一個。呼叫端要改模型名稱，建議把這個結果當成要馬上通知人的警報 |
+| 400 | `no_account` | `only` 指定的帳號都不存在或不允許這個 `model` |
 | 400 | `bad_image`、`image_too_large`、`image_unsupported` | `image` 資料不對、解碼後超過 2 MB、送給不能讀圖的 agy 模型（見上面 `image`） |
 | 401 | `unauthorized` | 金鑰無效 |
 | 413 | `too_large` | 本體超過上限，或 `prompt` 超過 1 MB |
@@ -159,7 +161,7 @@ CLAUDE_CONFIG_DIR=/srv/claude-homes/c claude   # 照畫面登入，登入資訊�
 借出整個帳號給呼叫端自己用（例如呼叫端要直接跑互動式 CLI）：
 
 ```
-POST /v1/lease        { "task": "標籤", "minutes": 30, "waitSec": 60, "where": "借去哪裡", "provider": "agy", "model": "...", "strict": false, "prefer": ["帳號名"] }
+POST /v1/lease        { "task": "標籤", "minutes": 30, "waitSec": 60, "where": "借去哪裡", "provider": "agy", "model": "...", "strict": false, "prefer": ["帳號名"], "only": ["帳號名"] }
 -> 200 { "leaseId": 17, "account": "a", "provider": "agy", "homes": { "caller-1": "/path/on/caller" } }
 
 POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
@@ -174,6 +176,7 @@ POST /v1/lease/17/return   { "ok": true, "ms": 4200 }
 - `where`（選填）：如果是任一帳號 `callerHomes` 裡有值（非空字串）的鍵，只借 `callerHomes` 有這個鍵的帳號（例如 `jinn` 只會借到有 `jinn` home 的帳號）；同供應商、model 允許的帳號一個都沒有就回 400 `no_home`（設定對不上，重試也一樣，所以不是 429）。有這個 home 但正忙或被排除的帳號照舊回 429。`where` 不是任何帳號的鍵時只當紀錄用的標籤，不篩帳號（例如 `repair`、`kb-exp`，它們自己拿 `homes.host`）。
 - `provider`（`agy` 或 `claude`，預設 `agy`，其他值回 400 `bad_request`）決定借哪一種帳號；回應的 `provider` 是借到的帳號的供應商。
 - `prefer`（選填）：帳號名稱陣列，最多 10 個非空字串，其他格式回 400 `bad_request`。在「本來就借得到」的帳號（同供應商、model 允許、門檻與 `strict` 規則不變、沒被借出、沒冷卻）之中，`prefer` 裡的先試，照給的順序，之後才是一般排序（週額度最早重置的先等）。`prefer` 不會讓借不到的帳號變成借得到（冷卻中、五小時低於 `min5h` 且 `strict`、已借出、model 不允許的都照舊排除，改借別的帳號）；不認得的名字直接忽略。
+- `only`（選填）：只借這些帳號，規則同 `/v1/chat` 的 `only`：指定的帳號都借不到回 429（不借別的），名字都對不上回 400 `no_account`。
 - `model` 選填：帶了就只借允許該模型的帳號；模型在封鎖清單內，或沒有任何該供應商的帳號允許它，回 400 `bad_model`。沒帶就不看模型。借出後借用者拿到 HOME 自己跑 CLI，撞到模型名稱失效要自己辨認（agy 是 `invalid model selection`／`not recognized as a known model` 訊息）。
 - `strict` 只有 `true` 才算：開了以後，帳號全被排除（例如週額度低於保留線）時即使是 `priority` 金鑰也不硬借，回 429 `unavailable`；沒開的 `priority` 金鑰維持原本「照順序硬用」。
 - 閘道重開（或當掉後再起來）時，還沒過期（借出時間＋`minutes`＋5 分鐘還在未來）的借據會重新拿鎖並握到歸還或到期，跟原本一樣可以歸還；重新拿到鎖之前這個帳號不會交給別人。接回的借據不還原 MCP（借用者可能正在用），留給歸還後下一次 chat 開頭還原；還有 MCP 狀態檔沒還原的帳號不會被借出。已經過期、或等不到鎖的借據標成 `restart`。
